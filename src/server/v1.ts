@@ -13,11 +13,11 @@ import { DshBridge } from './bridge.ts'
 import { acpPromptToUserMessage, resolveNeutralContent } from './content.ts'
 import {
   applyConfigOption, descriptorsToV1,
-  sessionConfigDescriptors, PERMISSION_CONFIG_ID,
+  sessionConfigDescriptors, MODE_CONFIG_ID, PERMISSION_CONFIG_ID,
   type EffortOptionValue, type ModelSelection, type PermissionPresetEntry, type PresetEntry, type ProviderModels, type SessionSelection,
 } from './config-options.ts'
 import { type AcpClientCall, ConnectionCore } from './core.ts'
-import { clipText, neutralToText, type NeutralUpdate } from './mapping.ts'
+import type { NeutralContent, NeutralUpdate } from './mapping.ts'
 
 /** 会话 mode 面：v1 标准 modes，从 dsh agent presets 构建。 */
 function modesFromPresets(presets: readonly PresetEntry[], currentMode: string): { currentModeId: string; availableModes: { id: string; name: string }[] } {
@@ -49,12 +49,15 @@ function isClientRuntimeMode(value: unknown): value is ClientRuntimeMode {
  * @param bridge - dsh 桥（列模型与 reasoning）。
  * @param config - 插件配置（provider/model/sandbox 覆写决定初始值）。
  * @param persisted - 从持久化日志重建的模型选择（可选）。
+ * @param recordedPreset - 日志记录的 preset id（可选；恢复时用，缺省取部署默认）。
+ * @param session - 已存在的会话（用于读当前权限预设；新建会话不传）。
  * @returns 初始选择 + 构造 configOptions 所需的 providers/efforts/sandboxModes。
  */
 async function resolveInitialSelection(
   bridge: DshBridge,
   config: AcpFullConfig,
   persisted?: { model: ModelSelection; effort?: string },
+  recordedPreset?: string,
   session?: Session,
 ): Promise<{ selection: SessionSelection; presets: PresetEntry[]; providers: ProviderModels[]; efforts: EffortOptionValue[]; sandboxModes: readonly SandboxMode[]; permission?: { presets: readonly PermissionPresetEntry[]; current: string } }> {
   const [presets, providers] = await Promise.all([bridge.listPresets(), bridge.listAllModels()])
@@ -64,8 +67,8 @@ async function resolveInitialSelection(
   const fallback = providers.find(entry => entry.models.length > 0)
   const provider = persisted?.model.provider ?? config.provider ?? fallback?.providerId ?? ''
   const model = persisted?.model.model ?? config.model ?? fallback?.models[0]?.id ?? ''
-  // 初始 mode：第一个 preset id，或 'standard' 兜底（mode 不持久化，preset 由部署决定）。
-  const mode = presets[0]?.id ?? 'standard'
+  // mode 优先取日志记录的 preset，其次部署默认（无 preset registry 时为空字符串）。
+  const mode = recordedPreset ?? presets[0]?.id ?? 'standard'
   // 初始 sandbox：配置覆写优先，否则部署默认；无 sandbox 服务时 undefined。
   const sandboxModes = bridge.sandboxModes()
   const sandbox = config.sandbox ?? bridge.defaultSandboxMode()
@@ -126,6 +129,14 @@ const AGENT_CAPABILITIES = {
   },
 }
 
+/** 中立工具内容 → v1 ToolCallContent（diff 直转，text/image 包一层 `{ type:'content', content }`）。 */
+async function resolveV1ToolCallContent(content: NeutralContent, attachments: AttachmentStore | undefined): Promise<Record<string, unknown>> {
+  if (content.type === 'diff') {
+    return await resolveNeutralContent(content, attachments) as Record<string, unknown>
+  }
+  return { type: 'content', content: await resolveNeutralContent(content, attachments) }
+}
+
 /** 中立更新 → v1 SessionUpdate；无对应面的更新返回 null。 */
 async function toV1Update(update: NeutralUpdate, attachments: AttachmentStore | undefined): Promise<SessionUpdate | null> {
   switch (update.kind) {
@@ -147,7 +158,10 @@ async function toV1Update(update: NeutralUpdate, attachments: AttachmentStore | 
         messageId: update.messageId,
         content: await resolveNeutralContent(update.content, attachments) as AcpContentBlock,
       }
-    case 'tool_call':
+    case 'tool_call': {
+      const content = update.content && update.content.length > 0
+        ? await Promise.all(update.content.map(c => resolveV1ToolCallContent(c, attachments)))
+        : undefined
       return {
         sessionUpdate: 'tool_call',
         toolCallId: update.toolCallId,
@@ -156,19 +170,26 @@ async function toV1Update(update: NeutralUpdate, attachments: AttachmentStore | 
         status: update.status,
         name: update.name,
         rawInput: update.rawInput,
+        ...(update.locations !== undefined && update.locations.length > 0 ? { locations: update.locations } : {}),
+        ...(content !== undefined ? {
+          content: content as unknown as NonNullable<Extract<SessionUpdate, { sessionUpdate: 'tool_call' }>['content']>,
+        } : {}),
       }
+    }
     case 'tool_call_update': {
-      const rawOutput = update.content ? clipText(neutralToText(update.content)) : undefined
-      // diff 内容作为 ACP ToolCallContent 上线（Devin 等 client 渲染为 inline diff）。
-      const diffContent = update.content?.filter(c => c.type === 'diff') ?? []
+      const content = update.content && update.content.length > 0
+        ? await Promise.all(update.content.map(c => resolveV1ToolCallContent(c, attachments)))
+        : undefined
       return {
         sessionUpdate: 'tool_call_update',
         toolCallId: update.toolCallId,
         status: update.status,
+        ...(update.title !== undefined ? { title: update.title } : {}),
         ...(update.toolKind !== undefined ? { kind: update.toolKind } : {}),
-        ...(rawOutput !== undefined ? { rawOutput } : {}),
-        ...(diffContent.length > 0 ? {
-          content: await Promise.all(diffContent.map(c => resolveNeutralContent(c, attachments))) as unknown as NonNullable<Extract<SessionUpdate, { sessionUpdate: 'tool_call_update' }>['content']>,
+        ...(update.rawOutput !== undefined ? { rawOutput: update.rawOutput } : {}),
+        ...(update.locations !== undefined && update.locations.length > 0 ? { locations: update.locations } : {}),
+        ...(content !== undefined ? {
+          content: content as unknown as NonNullable<Extract<SessionUpdate, { sessionUpdate: 'tool_call_update' }>['content']>,
         } : {}),
       }
     }
@@ -234,7 +255,8 @@ export function createV1App(
       logger(`session/new ignored ${params.mcpServers.length} mcpServers (dsh configures MCP servers through its own plugins)`)
     }
     const { selection, presets, providers, efforts, sandboxModes } = await resolveInitialSelection(bridge, config)
-    const handle = await bridge.createSession({ cwd: params.cwd, model: selection.model })
+    // preset 在 agent 创建时就组合（unpublished setup），并写进会话头的 meta。
+    const handle = await bridge.createSession({ cwd: params.cwd, model: selection.model, preset: selection.mode })
     // 配置覆写的 sandbox 模式写入会话日志（无覆写时沿用部署默认）。
     if (config.sandbox !== undefined) {
       try { bridge.setSandboxMode(handle.agent.session, config.sandbox) } catch (error) { logger(`sandbox override failed: ${String(error)}`) }
@@ -248,11 +270,12 @@ export function createV1App(
     if (params.mcpServers && params.mcpServers.length > 0) {
       logger(`session/load ignored ${params.mcpServers.length} mcpServers (dsh configures MCP servers through its own plugins)`)
     }
-    // 先读事件日志以恢复持久化的模型选择（request/header 快照）。
+    // 先读事件日志以恢复持久化的模型选择（request/header 快照）与 preset。
     const events = await bridge.readSessionEvents(params.sessionId)
     const persisted = bridge.resolvePersistedModel(events)
-    const { selection, presets, providers, efforts, sandboxModes } = await resolveInitialSelection(bridge, config, persisted)
-    const handle = await bridge.resumeSession(params.sessionId, selection.model)
+    const recorded = await bridge.recordedPreset(params.sessionId, events)
+    const { selection, presets, providers, efforts, sandboxModes } = await resolveInitialSelection(bridge, config, persisted, recorded)
+    const handle = await bridge.resumeSession(params.sessionId, selection.model, recorded)
     // resume 后从会话事件日志解析已持久化的 sandbox 覆写。
     const resumedSandbox = bridge.resolveSandboxMode(handle.agent.session)
     const record = core.register(handle, { ...selection, ...(resumedSandbox !== undefined ? { sandbox: resumedSandbox } : {}) })
@@ -271,18 +294,21 @@ export function createV1App(
     if (parentModel === undefined) {
       throw new Error(`cannot fork session ${params.sessionId}: its log records no provider/model to inherit`)
     }
+    // fork 继承父会话的 preset，而不只是模型：子会话的历史是父组合下产生的。
+    const parentPreset = parent?.selection.mode ?? await bridge.recordedPreset(params.sessionId, events)
     const handle = await bridge.createSession({
       cwd: params.cwd,
       model: parentModel,
+      ...(parentPreset !== undefined ? { preset: parentPreset } : {}),
       seed: bridge.forkSeed(events),
       parentSession: SessionId(params.sessionId),
     })
     // fork 继承父会话的模型选择；sandbox 模式从新会话事件日志解析（seed 继承父覆写）。
     const sandboxModes = bridge.sandboxModes()
     const inheritedSandbox = bridge.resolveSandboxMode(handle.agent.session)
-    // 父会话非 live 时没有完整 selection，按重建出的模型选择 + 默认 mode 组合。
+    // 父会话非 live 时没有完整 selection，按重建出的模型选择 + 继承的 preset 组合。
     const parentSelection: SessionSelection = parent?.selection ?? {
-      mode: 'standard',
+      mode: parentPreset ?? 'standard',
       model: parentModel,
     }
     const record = core.register(handle, { ...parentSelection, ...(inheritedSandbox !== undefined ? { sandbox: inheritedSandbox } : {}) })
@@ -316,11 +342,12 @@ export function createV1App(
   })
 
   app.onRequest('session/resume', async ({ params }) => {
-    // 先读事件日志以恢复持久化的模型选择（request/header 快照）。
+    // 先读事件日志以恢复持久化的模型选择（request/header 快照）与 preset。
     const events = await bridge.readSessionEvents(params.sessionId)
     const persisted = bridge.resolvePersistedModel(events)
-    const { selection, presets, providers, efforts, sandboxModes } = await resolveInitialSelection(bridge, config, persisted)
-    const handle = await bridge.resumeSession(params.sessionId, selection.model)
+    const recorded = await bridge.recordedPreset(params.sessionId, events)
+    const { selection, presets, providers, efforts, sandboxModes } = await resolveInitialSelection(bridge, config, persisted, recorded)
+    const handle = await bridge.resumeSession(params.sessionId, selection.model, recorded)
     // resume 后从会话事件日志解析已持久化的 sandbox 覆写。
     const resumedSandbox = bridge.resolveSandboxMode(handle.agent.session)
     const record = core.register(handle, { ...selection, ...(resumedSandbox !== undefined ? { sandbox: resumedSandbox } : {}) })
@@ -354,14 +381,14 @@ export function createV1App(
       bridge.applyRuntimeMode(record.agent.session, params.modeId)
       return {}
     }
-    // mode 现在是 agent preset id；切换时 recompose。
+    // mode 现在是 agent preset id；切换时经 registry.select 重新组合（写
+    // agent-preset/selected 日志；已产出的会话会被拒绝）。
     if (params.modeId !== record.selection.mode) {
-      await bridge.recomposePreset(record.agent.ctx, params.modeId)
+      await bridge.selectPreset(record, params.modeId)
     }
-    record.selection = { ...record.selection, mode: params.modeId }
     await client.notify('session/update', {
       sessionId: record.sessionId,
-      update: { sessionUpdate: 'current_mode_update', currentModeId: params.modeId },
+      update: { sessionUpdate: 'current_mode_update', currentModeId: record.selection.mode },
     })
     return {}
   })
@@ -386,9 +413,10 @@ export function createV1App(
     }
     const next = applyConfigOption(record.selection, params.configId, params.value)
     if (next === null) throw new Error(`unsupported config option ${params.configId} or value ${String(params.value)}`)
-    // mode 切换：recompose agent 到新 preset
-    if (params.configId === 'mode' && next.mode !== record.selection.mode) {
-      await bridge.recomposePreset(record.agent.ctx, next.mode)
+    // mode 切换：经 registry.select 重新组合（写 agent-preset/selected 日志；已产出
+    // 的会话会被拒绝）。selectPreset 同时把实际生效的 id 写回 record.selection。
+    if (params.configId === MODE_CONFIG_ID && next.mode !== record.selection.mode) {
+      await bridge.selectPreset(record, next.mode)
     }
     // sandbox 切换：追加 sandbox/mode 事件到会话日志
     if (params.configId === 'sandbox' && next.sandbox !== record.selection.sandbox) {
@@ -396,14 +424,15 @@ export function createV1App(
     }
     // model/effort 必须经 agent.model.select() 落地为持久选择：0.2 在 step
     // preparation 之后拒绝再从 agent/request 改写 reasoningEffort。
-    core.updateSelection(record, next)
+    // mode 的落地已发生在 selectPreset 里，这里只同步其余字段。
+    core.updateSelection(record, { ...next, mode: record.selection.mode })
     const [presets, providers, rawEfforts] = await Promise.all([
       bridge.listPresets(),
       bridge.listAllModels(),
       bridge.resolveModelReasoning(next.model.provider, next.model.model),
     ])
     const efforts: EffortOptionValue[] = rawEfforts.map(e => ({ value: e.id, name: e.name, ...(e.description !== undefined ? { description: e.description } : {}) }))
-    return { configOptions: descriptorsToV1(sessionConfigDescriptors(next, presets, providers, efforts, bridge.sandboxModes(), bridge.permissionPresets(record.agent.session))) }
+    return { configOptions: descriptorsToV1(sessionConfigDescriptors(record.selection, presets, providers, efforts, bridge.sandboxModes(), bridge.permissionPresets(record.agent.session))) }
   })
 
   // ACP: a method the agent does not advertise must answer -32601, not a generic

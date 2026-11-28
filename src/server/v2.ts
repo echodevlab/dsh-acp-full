@@ -12,7 +12,7 @@ import type { AcpFullConfig, ClientRuntimeMode } from '../types.ts'
 import { DshBridge } from './bridge.ts'
 import { acpPromptToUserMessage, resolveNeutralContent } from './content.ts'
 import {
-  applyConfigOption, descriptorsToV2, sessionConfigDescriptors, PERMISSION_CONFIG_ID,
+  applyConfigOption, descriptorsToV2, sessionConfigDescriptors, MODE_CONFIG_ID, PERMISSION_CONFIG_ID,
   type EffortOptionValue, type ModelSelection, type PermissionPresetEntry, type PresetEntry, type ProviderModels, type SessionSelection,
 } from './config-options.ts'
 import { type AcpClientCall, ConnectionCore } from './core.ts'
@@ -76,11 +76,14 @@ function parseSetConfigOptionRequest(raw: unknown): SetSessionConfigOptionReques
  * @param bridge - dsh 桥（列 preset、模型与 reasoning）。
  * @param config - 插件配置（provider/model/sandbox 覆写决定初始值）。
  * @param persisted - 从持久化日志重建的模型选择（可选）。
+ * @param recordedPreset - 日志记录的 preset id（可选；恢复时用，缺省取部署默认）。
+ * @param session - 已存在的会话（用于读当前权限预设；新建会话不传）。
  */
 async function resolveInitialSelection(
   bridge: DshBridge,
   config: AcpFullConfig,
   persisted?: { model: ModelSelection; effort?: string },
+  recordedPreset?: string,
   session?: Session,
 ): Promise<{ selection: SessionSelection; presets: PresetEntry[]; providers: ProviderModels[]; efforts: EffortOptionValue[]; sandboxModes: readonly SandboxMode[]; permission?: { presets: readonly PermissionPresetEntry[]; current: string } }> {
   const [presets, providers] = await Promise.all([bridge.listPresets(), bridge.listAllModels()])
@@ -90,7 +93,8 @@ async function resolveInitialSelection(
   const fallback = providers.find(entry => entry.models.length > 0)
   const provider = persisted?.model.provider ?? config.provider ?? fallback?.providerId ?? ''
   const model = persisted?.model.model ?? config.model ?? fallback?.models[0]?.id ?? ''
-  const mode = presets[0]?.id ?? 'standard'
+  // mode 优先取日志记录的 preset，其次部署默认（无 preset registry 时为空字符串）。
+  const mode = recordedPreset ?? presets[0]?.id ?? 'standard'
   const sandboxModes = bridge.sandboxModes()
   const sandbox = config.sandbox ?? bridge.defaultSandboxMode()
   const selection: SessionSelection = {
@@ -142,7 +146,10 @@ async function toV2Update(update: NeutralUpdate, attachments: AttachmentStore | 
         messageId: update.messageId,
         content: await resolveNeutralContent(update.content, attachments),
       }
-    case 'tool_call':
+    case 'tool_call': {
+      const content = update.content && update.content.length > 0
+        ? await Promise.all(update.content.map(c => resolveToolCallContent(c, attachments)))
+        : undefined
       return {
         sessionUpdate: 'tool_call_update',
         toolCallId: update.toolCallId,
@@ -151,13 +158,19 @@ async function toV2Update(update: NeutralUpdate, attachments: AttachmentStore | 
         kind: update.toolKind,
         status: update.status,
         rawInput: update.rawInput,
+        ...(update.locations !== undefined && update.locations.length > 0 ? { locations: update.locations } : {}),
+        ...(content !== undefined ? { content: content as unknown as NonNullable<Extract<SessionUpdate, { sessionUpdate: 'tool_call_update' }>['content']> } : {}),
       }
+    }
     case 'tool_call_update':
       return {
         sessionUpdate: 'tool_call_update',
         toolCallId: update.toolCallId,
         status: update.status,
+        ...(update.title !== undefined ? { title: update.title } : {}),
         ...(update.toolKind !== undefined ? { kind: update.toolKind } : {}),
+        ...(update.rawOutput !== undefined ? { rawOutput: update.rawOutput } : {}),
+        ...(update.locations !== undefined && update.locations.length > 0 ? { locations: update.locations } : {}),
       }
     case 'plan':
       return {
@@ -202,17 +215,21 @@ async function resolveToolCallContent(content: NeutralContent, attachments: Atta
 
 /** 把单个文件的 before/after 生成一段最小 git-patch 文本。 */
 function toGitPatch(path: string, oldText: string | null, newText: string): string {
-  const header = oldText === null
-    ? `diff --git a/${path} b/${path}\nnew file mode 100644\n--- /dev/null\n+++ b/${path}\n`
-    : `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n`
-  const oldLines = (oldText ?? '').split('\n')
+  if (oldText === null) {
+    const header = `diff --git a/${path} b/${path}\nnew file mode 100644\n--- /dev/null\n+++ b/${path}\n`
+    if (newText.length === 0) return header
+    const newLines = newText.split('\n')
+    return `${header}@@ -0,0 +1,${newLines.length} @@\n${newLines.map(l => `+${l}`).join('\n')}\n`
+  }
+  const header = `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n`
+  const oldLines = oldText.split('\n')
   const newLines = newText.split('\n')
   const hunkHeader = `@@ -1,${oldLines.length} +1,${newLines.length} @@\n`
   const body = oldLines.map(l => `-${l}`).join('\n') + (oldLines.length > 0 ? '\n' : '') + newLines.map(l => `+${l}`).join('\n')
   return header + hunkHeader + body + '\n'
 }
 
-/** 把中立更新发给 v2 client；工具结果先发 content chunk 再发状态更新。 */
+/** 把中立更新发给 v2 client；工具结果先发 content chunk，再在 tool_call_update 附带最终 content/locations/rawOutput。 */
 async function emitV2(
   client: AcpClientCall,
   sessionId: SessionIdType,
@@ -221,16 +238,25 @@ async function emitV2(
 ): Promise<void> {
   for (const update of updates) {
     if (update.kind === 'tool_call_update' && update.content && update.content.length > 0) {
-      for (const content of update.content) {
+      const resolved = await Promise.all(update.content.map(c => resolveToolCallContent(c, attachments)))
+      for (const content of resolved) {
         await client.notify('session/update', {
           sessionId,
           update: {
             sessionUpdate: 'tool_call_content_chunk',
             toolCallId: update.toolCallId,
-            content: await resolveToolCallContent(content, attachments),
+            content,
           },
         })
       }
+      const wire = await toV2Update(update, attachments)
+      if (wire) {
+        await client.notify('session/update', {
+          sessionId,
+          update: { ...wire, content: resolved },
+        })
+      }
+      continue
     }
     const wire = await toV2Update(update, attachments)
     if (wire) await client.notify('session/update', { sessionId, update: wire })
@@ -271,7 +297,8 @@ export function createV2App(
       logger(`session/new ignored ${params.mcpServers.length} mcpServers (dsh configures MCP servers through its own plugins)`)
     }
     const { selection, presets, providers, efforts, sandboxModes } = await resolveInitialSelection(bridge, config)
-    const handle = await bridge.createSession({ cwd: params.cwd, model: selection.model })
+    // preset 在 agent 创建时就组合（unpublished setup），并写进会话头的 meta。
+    const handle = await bridge.createSession({ cwd: params.cwd, model: selection.model, preset: selection.mode })
     // 配置覆写的 sandbox 模式写入会话日志（无覆写时沿用部署默认）。
     if (config.sandbox !== undefined) {
       try { bridge.setSandboxMode(handle.agent.session, config.sandbox) } catch (error) { logger(`sandbox override failed: ${String(error)}`) }
@@ -332,18 +359,21 @@ export function createV2App(
     if (parentModel === undefined) {
       throw new Error(`cannot fork session ${params.sessionId}: its log records no provider/model to inherit`)
     }
+    // fork 继承父会话的 preset，而不只是模型：子会话的历史是父组合下产生的。
+    const parentPreset = parent?.selection.mode ?? await bridge.recordedPreset(params.sessionId, events)
     const handle = await bridge.createSession({
       cwd: params.cwd,
       model: parentModel,
+      ...(parentPreset !== undefined ? { preset: parentPreset } : {}),
       seed: bridge.forkSeed(events),
       parentSession: SessionId(params.sessionId),
     })
     // fork 继承父会话的模型选择；sandbox 模式从新会话事件日志解析（seed 继承父覆写）。
     const sandboxModes = bridge.sandboxModes()
     const inheritedSandbox = bridge.resolveSandboxMode(handle.agent.session)
-    // 父会话非 live 时没有完整 selection，按重建出的模型选择 + 默认 mode 组合。
+    // 父会话非 live 时没有完整 selection，按重建出的模型选择 + 继承的 preset 组合。
     const parentSelection: SessionSelection = parent?.selection ?? {
-      mode: 'standard',
+      mode: parentPreset ?? 'standard',
       model: parentModel,
     }
     const record = core.register(handle, { ...parentSelection, ...(inheritedSandbox !== undefined ? { sandbox: inheritedSandbox } : {}) })
@@ -358,11 +388,12 @@ export function createV2App(
   })
 
   app.onRequest('session/resume', async ({ params }) => {
-    // 先读事件日志以恢复持久化的模型选择（request/header 快照）。
+    // 先读事件日志以恢复持久化的模型选择（request/header 快照）与 preset。
     const events = await bridge.readSessionEvents(params.sessionId)
     const persisted = bridge.resolvePersistedModel(events)
-    const { selection, presets, providers, efforts, sandboxModes } = await resolveInitialSelection(bridge, config, persisted)
-    const handle = await bridge.resumeSession(params.sessionId, selection.model)
+    const recorded = await bridge.recordedPreset(params.sessionId, events)
+    const { selection, presets, providers, efforts, sandboxModes } = await resolveInitialSelection(bridge, config, persisted, recorded)
+    const handle = await bridge.resumeSession(params.sessionId, selection.model, recorded)
     // resume 后从会话事件日志解析已持久化的 sandbox 覆写。
     const resumedSandbox = bridge.resolveSandboxMode(handle.agent.session)
     const record = core.register(handle, { ...selection, ...(resumedSandbox !== undefined ? { sandbox: resumedSandbox } : {}) })
@@ -402,9 +433,10 @@ export function createV2App(
     }
     const next = applyConfigOption(record.selection, params.configId, params.value as string | boolean)
     if (next === null) throw new Error(`unsupported config option ${params.configId} or value ${String(params.value)}`)
-    // mode 切换：recompose agent 到新 preset
-    if (params.configId === 'mode' && next.mode !== record.selection.mode) {
-      await bridge.recomposePreset(record.agent.ctx, next.mode)
+    // mode 切换：经 registry.select 重新组合（写 agent-preset/selected 日志；已产出
+    // 的会话会被拒绝）。selectPreset 同时把实际生效的 id 写回 record.selection。
+    if (params.configId === MODE_CONFIG_ID && next.mode !== record.selection.mode) {
+      await bridge.selectPreset(record, next.mode)
     }
     // sandbox 切换：追加 sandbox/mode 事件到会话日志
     if (params.configId === 'sandbox' && next.sandbox !== record.selection.sandbox) {
@@ -412,7 +444,8 @@ export function createV2App(
     }
     // model/effort 必须经 agent.model.select() 落地为持久选择：0.2 在 step
     // preparation 之后拒绝再从 agent/request 改写 reasoningEffort。
-    core.updateSelection(record, next)
+    // mode 的落地已发生在 selectPreset 里，这里只同步其余字段。
+    core.updateSelection(record, { ...next, mode: record.selection.mode })
     const [presets, providers, rawEfforts] = await Promise.all([
       bridge.listPresets(),
       bridge.listAllModels(),

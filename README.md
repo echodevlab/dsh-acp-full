@@ -70,6 +70,16 @@ cd ~/.dsh/profiles/acp
 }
 ```
 
+Install the packages the preset declarations name that `dsh-base` does not already depend on —
+`@deepseek-ai/dsh-agent-preset`, `@deepseek-ai/dsh-agent-preset-registry`,
+`@deepseek-ai/dsh-persona`, `@deepseek-ai/dsh-time-context`, `@deepseek-ai/dsh-tool-ask-user`,
+`@deepseek-ai/dsh-terminal`, `@deepseek-ai/dsh-terminal-bash`, `@deepseek-ai/dsh-fs-local`,
+`@deepseek-ai/dsh-tool-bash-persistent`, `@deepseek-ai/dsh-tool-pwsh-persistent`,
+`@deepseek-ai/dsh-tool-str-replace-editor`, and `@deepseek-ai/dsh-tool-present` — all at
+`0.2.2-rc.5`. A preset whose rows cannot resolve
+fails its mount audit by name at startup rather than at the first prompt, so the roster tells you
+immediately which one is incomplete.
+
 `cordis.yml`:
 
 ```yaml
@@ -194,8 +204,9 @@ cd ~/.dsh/profiles/acpdev
 ```
 
 `cordis.yml`, `cordis.patch.yml`, and `pnpm-workspace.yaml` are identical to the released profile
-above. Drop `@deepseek-ai/dsh-experimental-auto-review` from both the dependency list and the bundle
-list if you do not want the experimental Auto review preset.
+above, including the extra preset packages noted there. Drop
+`@deepseek-ai/dsh-experimental-auto-review` from both the dependency list and the bundle list if you
+do not want the experimental Auto review preset.
 
 Install and run:
 
@@ -267,7 +278,8 @@ T3 Code negotiates **ACP v2** and then:
 | New thread that reopens an old one | `session/resume` with `replayFrom: { type: "start" }` |
 | Model / sandbox / mode pickers | `session/set_config_option` — values sent **without** the v2 `type` discriminator |
 | Send a prompt | `session/prompt` |
-| Approval prompt | server → client `session/request_permission` with `title` + `subject.toolCall` |
+| Approval prompt | server → client `session/request_permission` with `title` + `description` + `subject.toolCall` |
+| Tool cards | `tool_call` / `tool_call_update` carrying `title`, `kind`, `content` and `locations` |
 
 Three details of that traffic are handled specifically for T3 Code:
 
@@ -292,7 +304,7 @@ The connection router reads the client's `initialize` request and dispatches to 
 | session/new, session/prompt, session/cancel | yes | yes |
 | session/list, session/fork, session/resume, session/close | yes | yes |
 | session/load | yes (resume session and replay history) | — (not in v2 draft) |
-| session/set_mode | yes (`default` / `plan`) | — (not in v2 draft) |
+| session/set_mode | yes (agent preset id) | — (not in v2 draft) |
 | session/delete | no (dsh logs are append-only) | no |
 | session/set_config_option | yes for the `devin` client adapter | yes (mode/model/effort/permission) |
 | permission presets (sandbox + approval), incl. Auto review | via `configId: "permission"` | yes |
@@ -335,8 +347,8 @@ connection.
 | `agent/assistant-stream` chunk (live) | `agent_message_chunk` / `agent_thought_chunk` as produced | same |
 | `assistant/message` (replay only) | `agent_message_chunk` / `agent_thought_chunk` | same |
 | `assistant/attempt` | — (no surface content) | — |
-| `tool/call` | `tool_call` | `tool_call_update` |
-| `tool/result` | `tool_call_update` (+ `rawOutput`) | `tool_call_content_chunk` + `tool_call_update` |
+| `tool/call` | `tool_call` (title/kind/content/locations from the tool's presenter) | `tool_call_update` (same fields) |
+| `tool/result` | `tool_call_update` (+ `rawOutput`, `content`, `locations`) | `tool_call_content_chunk` per content item, then `tool_call_update` carrying the same `content` plus `rawOutput`/`locations` |
 | `todo/write` | `plan` / `plan_removed` | `plan_update` / `plan_removed` |
 | `plan/mode` | `current_mode_update` | — (v2 draft has no mode update) |
 | `session/title` | `session_info_update` | `session_info_update` |
@@ -355,6 +367,61 @@ duplicate everything the client already received.
 The `user/message` event for the prompt currently being driven is suppressed: the client already displayed the user's input when it sent `session/prompt`, so echoing it back would duplicate the message. Historical `user/message` events (replayed on `session/load`) are still streamed.
 
 v1 `session/prompt` responses carry `stopReason` and per-turn `usage` (`totalTokens`/`inputTokens`/`outputTokens`); v2 conveys the stop reason through the idle `state_update` (v2 `PromptResponse` is empty by protocol).
+
+### Tool call presentation
+
+dsh tools declare how their calls render (`ToolDefinition.presentCall` / `presentResult`, see
+`@deepseek-ai/dsh-tools`), and this server projects those views onto the standard ACP fields instead
+of inventing its own vocabulary:
+
+| Tool view | ACP `tool_call` / `tool_call_update` |
+| --- | --- |
+| `card: 'generic'` | `title`, `kind`, plus the view's `content` and `locations` |
+| `card: 'terminal'` | `kind: 'execute'`, the command as `title`, the one-line `description` as content; the result's `output` becomes the update's content |
+| `card: 'diff'` | `kind: 'edit'`, one `diff` content item per file (paths resolved against the session `cwd`, because ACP requires absolute paths) |
+| `card: 'read'` | the read window's text as content, and a `locations` entry carrying `path` + `offset` |
+| `card: 'search'` | match groups (`shape: 'matches'`) become one location per file at its first match; path lists (`shape: 'paths'`) become locations without a line |
+
+When a tool declares no presenter, the mapping falls back to a name heuristic for `kind` and to the
+call arguments / result `meta` for locations and diffs, so a deployment that composes no presenters
+still renders sensibly. Results also carry `rawOutput` (the clipped model-facing text) for clients
+that prefer plain text.
+
+Location paths are always absolute: a relative path is resolved through the session `cwd` and
+dropped when no absolute `cwd` is available, rather than emitted in a form ACP forbids.
+
+`session/request_permission` reuses the pending call's `title` and `kind`, and carries the approval
+reason as `description` (v2) or as a text content item on the tool call (v1). A localized
+`displayReason` is preferred over the raw `reason`, matched against the process locale (`LC_ALL` /
+`LANG`, then `Intl`), falling back to `en`.
+
+### Modes are agent presets
+
+The `mode` surface is dsh's **agent preset** registry, not an ACP plan mode. This package ships three
+preset declarations (`presets/standard.patch.yml`, `ptc.patch.yml`, `minimal.patch.yml`) as separate
+patch layers of its bundle:
+
+| Preset | Composition |
+| --- | --- |
+| `standard` | the full coding agent: filesystem, shell, search, skills, plans, goals, subagents, workflows |
+| `ptc` | the same composition with the Code Mode executor, so tools reach the model through a generated SDK and `run_code` |
+| `minimal` | a persistent shell plus `str_replace_editor`, nothing else |
+
+Because each preset is the profile's *complete* agent composition, `cordis.patch.yml` disables the
+host-plane rows those presets restate (tools, prompt sections, delegation backends). Left enabled
+they would apply to every session *in addition to* the preset's own rows, so a `minimal` session
+would still see `read`/`glob`/`todo_write` and two competing `persona` sections. The registries
+themselves stay on the host plane.
+
+Preset selection is composed at agent creation (an unpublished `setup` callback), so:
+
+- `meta.agentPreset` is snapshotted in the session header, and `session/load`, `session/resume`, and
+  `session/fork` recompose the preset the log records — the history's tool calls are only
+  interpretable under the composition that produced them.
+- Switching modes goes through `AgentPresetRegistry.select`, which rejects a session that already
+  produced output. A half-switched tool set would leave calls the new composition cannot explain.
+- A deployment with no preset registry (a bare `dsh-base` profile) composes nothing and every
+  session inherits the host composition; `listPresets` then reports an empty roster.
 
 ### Permissions
 
@@ -486,9 +553,10 @@ bun run build       # lib/ (bun) + lib/types (tsc)
 ## Known Limitations and Deferred Work
 
 - **Session deletion is unsupported.** dsh persisted logs are append-only; `session/delete` is rejected and not advertised in capabilities.
-- **v2 has no mode notification surface.** `plan/mode` changes reach v1 clients as `current_mode_update`; v2 clients observe plan state through `plan_update` only. `session/set_mode` maintains the ACP-facing mode and does not force dsh's plan mode (the model toggles that through its own tools).
+- **v2 has no mode notification surface.** `plan/mode` changes reach v1 clients as `current_mode_update`; v2 clients observe plan state through `plan_update` only. (`session/set_mode` carries the agent preset id, which is a different surface: a preset switch recomposes the agent and is refused once the session has produced output.)
 - **No `usage_update` notification.** dsh reports per-step token accounting but no context-window size; v1 prompt responses carry usage instead.
-- **`terminal_update` (v2) has no dsh source.** dsh terminal output arrives through tool results.
+- **`terminal_update` (v2) has no dsh source.** dsh terminal output arrives through tool results; the terminal presenter's `output` and exit status ride on `tool_call_update` instead.
 - **`supported` in `providers/list` is empty.** dsh provider routes do not expose ACP wire-protocol names; providers are reported as required.
 - **Client-side MCP, NES, and document surfaces are not supported** by dsh; they are rejected or ignored as documented above. v2 `session/set_config_option` supports mode/model/effort/sandbox.
+- **Tool locations are absolute-path only.** ACP types them as `AbsolutePath`; a tool that reports a relative path with no absolute session `cwd` available yields no location rather than a path the schema forbids.
 - `resource_link` content is rendered as text rather than preserved as a structured link (dsh has no resource-link block).

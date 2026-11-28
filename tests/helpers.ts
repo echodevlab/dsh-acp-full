@@ -20,10 +20,14 @@ export interface FakeState {
   persistedModel?: { model: { provider: string; model: string }; effort?: string }
   /** 权限预设切换记录（验证走 permissionPresets 而非 applyConfigOption）。 */
   permissionSwitches: { preset: string; session?: unknown }[]
+  /** preset 切换记录（验证走 registry.select 的写路径）。 */
+  presetSelections: string[]
+  /** 恢复时会话日志记录的 preset id。 */
+  recordedPreset?: string
 }
 
 export function makeState(): FakeState {
-  return { cancelled: [], resumed: [], closed: [], prompts: 0, replays: 0, permissionSwitches: [] }
+  return { cancelled: [], resumed: [], closed: [], prompts: 0, replays: 0, permissionSwitches: [], presetSelections: [] }
 }
 
 /** 最小 agent 句柄。 */
@@ -49,6 +53,7 @@ export function makeBridge(state: FakeState): DshBridge {
     },
     readSessionEvents: async () => [],
     resolvePersistedModel: () => state.persistedModel,
+    recordedPreset: async () => state.recordedPreset,
     sessionTitle: async () => 'Test session',
     forkSeed: (events: readonly unknown[]) => events,
     listSessions: async () => [{
@@ -60,7 +65,11 @@ export function makeBridge(state: FakeState): DshBridge {
     listAllModels: async () => [{ providerId: 'deepseek', providerName: 'DeepSeek', models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }] }],
     resolveModelReasoning: async () => [],
     listPresets: async () => [{ id: 'standard', name: 'Standard mode' }, { id: 'code', name: 'PTC mode' }],
-    recomposePreset: async () => {},
+    selectPreset: async (record: { selection: { mode?: string } }, presetId: string) => {
+      state.presetSelections.push(presetId)
+      record.selection = { ...record.selection, mode: presetId }
+      return presetId
+    },
     // 默认不组合 permissionPresets，调用方回退到独立 sandbox 选项。
     permissionPresets: () => undefined,
     setPermissionPreset: () => {},

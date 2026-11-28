@@ -20,6 +20,7 @@
       "default": "./lib/invariant.js"
     },
     "./cordis.patch.yml": "./cordis.patch.yml",
+    "./presets/*.patch.yml": "./presets/*.patch.yml",
     "./package.json": "./package.json",
     "./src/*": "./src/*"
   },
@@ -27,6 +28,7 @@
     "lib",
     "cordis.patch.yml",
     "cordis.yml",
+    "presets",
     "README.md",
     "README.zh.md",
     "LICENSE"
@@ -57,9 +59,11 @@
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.1.0",
     "@deepseek-ai/dsh-invariants": "^0.2.0-rc.2",
+    "@deepseek-ai/dsh-agent-preset": "0.2.2-rc.5",
     "@deepseek-ai/dsh-agent-preset-registry": "0.2.2-rc.5",
     "@deepseek-ai/dsh-session-title": "0.2.2-rc.5",
     "@deepseek-ai/dsh-tool-todo": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
     "@deepseek-ai/dsh-permission-presets": "0.2.2-rc.5"
   },
   "devDependencies": {
@@ -68,14 +72,21 @@
     "@types/bun": "latest",
     "oxlint": "^1.5.0",
     "typescript": "^5.8.0",
+    "@deepseek-ai/dsh-agent-preset": "0.2.2-rc.5",
     "@deepseek-ai/dsh-agent-preset-registry": "0.2.2-rc.5",
     "@deepseek-ai/dsh-session-title": "0.2.2-rc.5",
     "@deepseek-ai/dsh-tool-todo": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
     "@deepseek-ai/dsh-permission-presets": "0.2.2-rc.5"
   },
   "dsh": {
     "bundle": {
-      "patch": "./cordis.patch.yml"
+      "patch": [
+        "./cordis.patch.yml",
+        "./presets/standard.patch.yml",
+        "./presets/ptc.patch.yml",
+        "./presets/minimal.patch.yml"
+      ]
     }
   }
 }

@@ -10,6 +10,8 @@ import type { SandboxMode } from '@deepseek-ai/dsh-sandbox'
 import { SANDBOX_MODES, setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
 import type { SandboxPolicyService } from '@deepseek-ai/dsh-sandbox-policy'
 import type { PermissionPresetService } from '@deepseek-ai/dsh-permission-presets'
+import type { AgentPresetRegistry } from '@deepseek-ai/dsh-agent-preset-registry'
+import type { SessionRecord } from './core.ts'
 import type { PermissionPresetEntry } from './config-options.ts'
 import type { AcpFullConfig, ClientRuntimeMode } from '../types.ts'
 import type { ModelSelection } from './config-options.ts'
@@ -18,6 +20,8 @@ export interface NewSessionSpec {
   cwd: string
   /** 已解析的模型选择；注入 agent 创建的 agentOptions，使子代理可继承。 */
   model?: ModelSelection
+  /** 要组合的 agent preset id；未给时由 preset registry 的默认值决定。 */
+  preset?: string
   seed?: readonly SessionEvent[]
   parentSession?: SessionIdType
 }
@@ -61,36 +65,69 @@ export class DshBridge {
   }
 
   /**
-   * 创建全新 live agent 会话（可选 fork seed 与父会话谱系）。
-   * @param spec - cwd、seed 事件与可选 parentSession。
+   * 创建全新 live agent 会话（可选 preset 组合、fork seed 与父会话谱系）。
+   *
+   * preset 必须在这里（unpublished setup 内）组合，而不是建好 agent 之后再挂：
+   * 组合失败要回滚整个创建，`meta.agentPreset` 也要在 session 边界快照 meta 之前
+   * 就定下来，否则会话头里没有组合事实，恢复时会退回宿主组合。
+   * @param spec - cwd、preset、seed 事件与可选 parentSession。
    * @returns 拥有会话的 agent 句柄。
    */
   async createSession(spec: NewSessionSpec): Promise<AgentHandle> {
     const sessionId = SessionId(`acp-${randomUUID()}`)
+    const preset = await this.presetMount(spec.preset)
     const options: CreateAgentOptions = {
       sessionId,
       meta: {
         cwd: spec.cwd,
         ...(spec.parentSession !== undefined ? { parentSession: spec.parentSession } : {}),
+        ...(preset !== undefined ? { agentPreset: preset.id } : {}),
       },
       ...(spec.seed !== undefined && spec.seed.length > 0 ? { seed: spec.seed } : {}),
       agentOptions: this.agentOptions(spec.model),
+      ...(preset !== undefined ? { setup: preset.setup } : {}),
     }
     return await this.ctx.agents.create(options)
   }
 
   /**
-   * 从持久化日志恢复 live agent。
+   * 从持久化日志恢复 live agent，并重新组合它记录的 preset。
+   *
+   * 组合必须与创建时一致：历史里的工具调用只在新组合下可解释。id 取自日志
+   * （会话可能在 blank 期切换过），日志没记录时才用部署默认。
    * @param sessionId - 已持久化会话 id。
    * @param model - 已解析的模型选择；注入 agentOptions 使子代理可继承。
+   * @param recordedPreset - 日志里的 preset id（可选；缺省用部署默认）。
    * @returns 恢复后的 agent 句柄。
    */
-  async resumeSession(sessionId: string, model?: ModelSelection): Promise<AgentHandle> {
+  async resumeSession(sessionId: string, model?: ModelSelection, recordedPreset?: string): Promise<AgentHandle> {
+    const preset = await this.presetMount(recordedPreset)
     const options: ResumeAgentOptions = {
       resumeSessionId: SessionId(sessionId),
       agentOptions: this.agentOptions(model),
+      ...(preset !== undefined ? { setup: preset.setup } : {}),
     }
     return await this.ctx.agents.resume(options)
+  }
+
+  /**
+   * 解析并准备一次 preset 组合。
+   *
+   * 没有 preset registry 或未声明任何 preset 的部署（例如只用 `dsh-base` 的最小
+   * profile）组合不了 preset：此时返回 `undefined`，会话沿用宿主组合。
+   * @param requested - 请求的 preset id；缺省时用 registry 的默认值。
+   * @returns 会话头上要记录的 id 与 setup 回调，或 `undefined`（无可用 preset）。
+   */
+  private async presetMount(requested?: string): Promise<{ id: string; setup: (agentCtx: Context) => Promise<void> } | undefined> {
+    const presets = this.ctx.get('agentPresets') as AgentPresetRegistry | undefined
+    if (presets === undefined) return undefined
+    const listed = await presets.list()
+    if (listed.length === 0) return undefined
+    const resolved = await presets.resolve(requested)
+    return {
+      id: resolved.id,
+      setup: async (agentCtx: Context) => { await presets.mount(agentCtx, resolved.id) },
+    }
   }
 
   /**
@@ -260,13 +297,11 @@ export class DshBridge {
    * dsh 0.2 的 `ctx.agentPresets` 由 `dsh-agent-preset-registry` 提供；`AgentPreset`
    * 额外携带 `broken`（组合失败的原因）。只暴露可用的 preset——把一个装不起来的
    * preset 放进 mode 选择器只会让客户端切换后失败。
-   * @returns 可用的 preset id 与显示名。
+   * @returns 可用的 preset id、显示名与描述。
    */
   async listPresets(): Promise<{ id: string; name: string; description?: string }[]> {
-    const presets = this.ctx.get('agentPresets') as {
-      list?: () => Promise<{ id: string; name?: string; description?: string; broken?: string }[]>
-    } | undefined
-    if (!presets?.list) return []
+    const presets = this.ctx.get('agentPresets') as AgentPresetRegistry | undefined
+    if (presets === undefined) return []
     try {
       const listed = await presets.list()
       return listed
@@ -282,14 +317,56 @@ export class DshBridge {
   }
 
   /**
-   * 动态切换一个 agent 的 preset（mode）。
-   * @param agentCtx - agent 作用域上下文。
-   * @param presetId - 目标 preset id。
+   * 读会话日志里记录的 preset id（最后一次 `agent-preset/selected`，否则会话头）。
+   *
+   * 恢复必须按日志而不是只按会话头：header 是创建事实，blank 期切换过 preset 的
+   * 会话，后续 turn 是在新组合下产生的。header 从 live store 或 session-query 取，
+   * 都取不到时只看事件日志。
+   * @param sessionId - 会话 id。
+   * @param events - 该会话的完整事件日志。
+   * @returns 生效的 preset id，或 undefined（会话没记录 preset）。
    */
-  async recomposePreset(agentCtx: Context, presetId: string): Promise<void> {
-    const presets = this.ctx.get('agentPresets') as { recompose?: (agentCtx: Context, id: string) => Promise<unknown> } | undefined
-    if (!presets?.recompose) throw new Error('agent presets service is not available; cannot switch mode')
-    await presets.recompose(agentCtx, presetId)
+  async recordedPreset(sessionId: string, events: readonly SessionEvent[]): Promise<string | undefined> {
+    for (let i = events.length - 1; i >= 0; i--) {
+      const event = events[i]
+      if (event?.type === 'agent-preset/selected') {
+        const agentPreset = (event.data as { agentPreset?: unknown }).agentPreset
+        if (typeof agentPreset === 'string') return agentPreset
+      }
+    }
+    const live = this.ctx.sessions.get(SessionId(sessionId))
+    if (live?.header.agentPreset !== undefined) return live.header.agentPreset
+    const query = this.ctx.get('session-query') as SessionQueryEngine | undefined
+    if (query === undefined) return undefined
+    try {
+      const log = await query.readSession(SessionId(sessionId))
+      return log.session.agentPreset
+    } catch {
+      // 只读宿主 meta 失败不阻断恢复：preset 缺省回到部署默认。
+      return undefined
+    }
+  }
+
+  /**
+   * 动态切换一个 agent 的 preset（mode）。
+   *
+   * 走 registry 的 `select`：它校验 blank 约束、重新组合、并把
+   * `agent-preset/selected` 事件写进会话日志（模型可见 ⟺ 已记录——preset 决定工具
+   * schema 与 prompt section）。已有产出的会话切换会被 registry 拒绝，这正是要的：
+   * 半途换工具会留下新组合无法解释的历史调用。
+   * @param record - 目标会话记录。
+   * @param presetId - 目标 preset id。
+   * @returns 实际生效的 preset id。
+   * @throws 无 preset registry、preset 不存在或会话已开始（错误文本直接可见）。
+   */
+  async selectPreset(record: SessionRecord, presetId: string): Promise<string> {
+    const presets = this.ctx.get('agentPresets') as AgentPresetRegistry | undefined
+    if (presets === undefined) throw new Error('agent presets service is not available; cannot switch mode')
+    const applied = await presets.select(record.agent, presetId)
+    // 切换后 agent 的 ctx 已挂到新组合上；子代理继承的 agent.options 不受影响，
+    // 但 selection.mode 必须跟着走，否则 config option 会回报旧值。
+    record.selection = { ...record.selection, mode: applied }
+    return applied
   }
 
   /**

@@ -185,9 +185,9 @@ describe('ACP v1 协议', () => {
     const ctx = { on: () => () => {}, get: () => undefined, logger: () => ({ info: () => {} }) } as never
     const core = new ConnectionCore(ctx, () => {})
     const clientApp = client()
-    let seen: Record<string, unknown> | null = null
+    const seenList: Record<string, unknown>[] = []
     clientApp.onRequest('session/request_permission', ({ params }) => {
-      seen = params as Record<string, unknown>
+      seenList.push(params as Record<string, unknown>)
       return { outcome: { outcome: 'selected', optionId: 'allow-once' } }
     })
     const conn = clientApp.connect(createV1App(core, makeBridge(makeState()), {}, undefined, () => {}))
@@ -195,10 +195,62 @@ describe('ACP v1 协议', () => {
 
     const agent = { session: { id: 'acp-approval' } } as unknown as Agent
     core.sessions.set('acp-approval' as never, { sessionId: 'acp-approval', agent, selection: {} } as never)
-    const outcome = await core.onApproval({ agent, toolName: 'shell', callId: 'c1' } as never, async () => 'unavailable')
+    const outcome = await core.onApproval({ agent, toolName: 'shell', callId: 'c1', reason: 'outside workspace' } as never, async () => 'unavailable')
+    const bareOutcome = await core.onApproval({ agent, toolName: 'shell', callId: 'c2' } as never, async () => 'unavailable')
 
     expect(outcome).toBe('allowed-once')
-    expect(seen?.toolCall).toBeTruthy()
-    expect(seen?.subject).toBeUndefined()
+    expect(bareOutcome).toBe('allowed-once')
+    expect(seenList[0]?.toolCall).toMatchObject({
+      toolCallId: 'c1',
+      title: 'shell',
+      content: [{ type: 'content', content: { type: 'text', text: 'outside workspace' } }],
+    })
+    expect(seenList[0]?.subject).toBeUndefined()
+    expect((seenList[1]?.toolCall as { content?: unknown })?.content).toBeUndefined()
+  })
+
+  test('tool/result 映射为 v1 tool_call_update（content/rawOutput/locations）', async () => {
+    const handlers = new Map<string, (...args: unknown[]) => void>()
+    const ctx = {
+      on: (name: string, fn: (...args: unknown[]) => void) => { handlers.set(name, fn); return () => {} },
+      get: () => undefined,
+      logger: () => ({ info: () => {} }),
+    }
+    const core = new ConnectionCore(ctx as never, () => {})
+    const clientApp = client()
+    const seen: Record<string, unknown>[] = []
+    clientApp.onNotification('session/update', ({ params }) => { seen.push(params.update as unknown as Record<string, unknown>) })
+    const conn = clientApp.connect(createV1App(core, makeBridge(makeState()), {}, undefined, () => {}))
+    await conn.agent.request('initialize', { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} })
+    const created = await conn.agent.request('session/new', { cwd, mcpServers: [] })
+    const record = core.sessions.get(created.sessionId as never)
+    const onSession = handlers.get('session/event')
+    expect(onSession).toBeTruthy()
+
+    onSession!(record!.agent.session, {
+      type: 'tool/result',
+      seq: 2,
+      time: 2,
+      data: {
+        turn: 1,
+        step: 1,
+        message: { role: 'tool', id: 'tm1', toolCallId: 'c1', content: [{ type: 'text', text: 'edited ok' }], source: { kind: 'tool' } },
+        meta: { path: `${cwd}file.ts`, diffs: [{ path: `${cwd}file.ts`, oldText: 'a', newText: 'b' }] },
+      },
+    })
+    await Bun.sleep(50)
+
+    const update = seen.find(u => u.sessionUpdate === 'tool_call_update')
+    expect(update).toMatchObject({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'c1',
+      status: 'completed',
+      rawOutput: 'edited ok',
+      locations: [{ path: `${cwd}file.ts` }],
+      content: [
+        { type: 'content', content: { type: 'text', text: 'edited ok' } },
+        { type: 'diff', path: `${cwd}file.ts`, oldText: 'a', newText: 'b' },
+      ],
+    })
   })
 })

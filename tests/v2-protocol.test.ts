@@ -3,7 +3,7 @@
 import { describe, expect, test } from 'bun:test'
 import { PROTOCOL_VERSION, client } from '@agentclientprotocol/sdk/experimental/v2'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { ConnectionCore } from '../src/server/core.ts'
+import { approvalReason, ConnectionCore } from '../src/server/core.ts'
 import { createV2App } from '../src/server/v2.ts'
 import { cwd, makeBridge, makeCore, makeState } from './helpers.ts'
 
@@ -327,14 +327,14 @@ describe('ACP v2 协议', () => {
     }
   })
 
-  test('审批请求桥为 v2 wire 结构（title + subject.toolCall）', async () => {
+  test('审批请求桥为 v2 wire 结构（title + description + subject.toolCall）', async () => {
     // ACP v2 的 schema 没有顶层 toolCall；混用 v1 结构会被客户端拒绝、审批落空。
     const ctx = { on: () => () => {}, get: () => undefined, logger: () => ({ info: () => {} }) } as never
     const core = new ConnectionCore(ctx, () => {})
     const clientApp = client()
-    let seen: Record<string, unknown> | null = null
+    const seenList: Record<string, unknown>[] = []
     clientApp.onRequest('session/request_permission', ({ params }) => {
-      seen = params as Record<string, unknown>
+      seenList.push(params as Record<string, unknown>)
       return { outcome: { outcome: 'selected', optionId: 'allow-once' } }
     })
     const conn = clientApp.connect(createV2App(core, makeBridge(makeState()), {}, undefined, () => {}))
@@ -346,11 +346,173 @@ describe('ACP v2 协议', () => {
 
     const agent = { session: { id: 'acp-approval' } } as unknown as Agent
     core.sessions.set('acp-approval' as never, { sessionId: 'acp-approval', agent, selection: {} } as never)
-    const outcome = await core.onApproval({ agent, toolName: 'shell', callId: 'c1' } as never, async () => 'unavailable')
+    const outcome = await core.onApproval({ agent, toolName: 'shell', callId: 'c1', reason: 'needs network access' } as never, async () => 'unavailable')
+    const bareOutcome = await core.onApproval({ agent, toolName: 'shell', callId: 'c2' } as never, async () => 'unavailable')
 
     expect(outcome).toBe('allowed-once')
-    expect(seen?.title).toBe('shell')
-    expect((seen?.subject as { type?: string })?.type).toBe('tool_call')
-    expect(seen?.toolCall).toBeUndefined()
+    expect(bareOutcome).toBe('allowed-once')
+    expect(seenList[0]?.title).toBe('shell')
+    expect(seenList[0]?.description).toBe('needs network access')
+    expect((seenList[0]?.subject as { type?: string })?.type).toBe('tool_call')
+    expect(seenList[0]?.toolCall).toBeUndefined()
+    expect(seenList[1]?.description).toBeUndefined()
+  })
+
+  test('approvalReason 按语言优先取 displayReason 并回退到 reason', () => {
+    expect(approvalReason({
+      reason: 'escalate sandbox to workspace-write: edit config',
+      displayReason: { en: 'Allow with workspace-write: edit config', zh: '允许使用 workspace-write 权限：edit config' },
+    }, 'zh-CN')).toBe('允许使用 workspace-write 权限：edit config')
+    expect(approvalReason({
+      reason: 'fallback reason',
+      displayReason: { en: 'English text' },
+    }, 'fr-FR')).toBe('English text')
+    expect(approvalReason({ reason: '  plain reason  ' }, 'en-US')).toBe('plain reason')
+    expect(approvalReason({ reason: '   ' }, 'en-US')).toBeUndefined()
+  })
+
+  test('tool/result 映射为 v2 tool_call_content_chunk 与 tool_call_update（content/rawOutput/locations）', async () => {
+    const handlers = new Map<string, (...args: unknown[]) => void>()
+    const ctx = {
+      on: (name: string, fn: (...args: unknown[]) => void) => { handlers.set(name, fn); return () => {} },
+      get: () => undefined,
+      logger: () => ({ info: () => {} }),
+    }
+    const core = new ConnectionCore(ctx as never, () => {})
+    const clientApp = client()
+    const seen: Record<string, unknown>[] = []
+    clientApp.onNotification('session/update', ({ params }) => { seen.push(params.update as unknown as Record<string, unknown>) })
+    const conn = clientApp.connect(createV2App(core, makeBridge(makeState()), {}, undefined, () => {}))
+    await conn.agent.request('initialize', {
+      protocolVersion: PROTOCOL_VERSION,
+      capabilities: {},
+      info: { name: 'test-client', title: 'Test Client', version: '0.0.0' },
+    })
+    const created = await conn.agent.request('session/new', { cwd, mcpServers: [] })
+    const record = core.sessions.get(created.sessionId as never)
+    const onSession = handlers.get('session/event')
+    expect(onSession).toBeTruthy()
+
+    onSession!(record!.agent.session, {
+      type: 'tool/result',
+      seq: 2,
+      time: 2,
+      data: {
+        turn: 1,
+        step: 1,
+        message: { role: 'tool', id: 'tm1', toolCallId: 'c1', content: [{ type: 'text', text: 'created ok' }], source: { kind: 'tool' } },
+        meta: { path: `${cwd}added.ts`, diffs: [{ path: `${cwd}added.ts`, oldText: null, newText: 'hello\nworld' }] },
+      },
+    })
+    await Bun.sleep(50)
+
+    const chunks = seen.filter(u => u.sessionUpdate === 'tool_call_content_chunk')
+    const update = seen.find(u => u.sessionUpdate === 'tool_call_update')
+    expect(chunks).toHaveLength(2)
+    expect(chunks[0]?.content).toEqual({ type: 'content', content: { type: 'text', text: 'created ok' } })
+    expect(chunks[1]?.content).toMatchObject({
+      type: 'diff',
+      changes: [{ operation: 'add', path: `${cwd}added.ts`, fileType: 'text' }],
+    })
+    expect((chunks[1]?.content as { patch?: { text?: string } })?.patch?.text).toContain('@@ -0,0 +1,2 @@')
+    expect(update).toMatchObject({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'c1',
+      status: 'completed',
+      rawOutput: 'created ok',
+      locations: [{ path: `${cwd}added.ts` }],
+    })
+    expect((update?.content as unknown[])?.length).toBe(2)
+  })
+
+  test('通过 ctx.tools presenter 为 tool/call、tool/result 与审批窗口提供 ACP 展示字段', async () => {
+    const handlers = new Map<string, (...args: unknown[]) => void>()
+    const tools = {
+      get: (name: string) => name === 'read' ? {
+        presentCall: (args: { file_path: string; offset?: number }) => ({
+          card: 'generic' as const,
+          title: `Read ${args.file_path}`,
+          kind: 'read' as const,
+          locations: [{ path: args.file_path, line: args.offset ?? 1 }],
+        }),
+        presentResult: (_args: unknown, result: { content: unknown[] }) => ({
+          card: 'read' as const,
+          path: 'src/a.ts',
+          offset: 3,
+          lines: [{ number: 3, text: 'hello' }],
+          totalLines: 10,
+          content: [{ type: 'text' as const, text: '3: hello' }],
+          raw: result.content,
+        }),
+      } : undefined,
+    }
+    const ctx = {
+      on: (name: string, fn: (...args: unknown[]) => void) => { handlers.set(name, fn); return () => {} },
+      get: (key: string) => key === 'tools' ? tools : undefined,
+      logger: () => ({ info: () => {} }),
+    }
+    const core = new ConnectionCore(ctx as never, () => {})
+    const clientApp = client()
+    const seen: Record<string, unknown>[] = []
+    let seenPermission: Record<string, unknown> | null = null
+    clientApp.onNotification('session/update', ({ params }) => { seen.push(params.update as unknown as Record<string, unknown>) })
+    clientApp.onRequest('session/request_permission', ({ params }) => {
+      seenPermission = params as Record<string, unknown>
+      return { outcome: { outcome: 'selected', optionId: 'allow-once' } }
+    })
+    const conn = clientApp.connect(createV2App(core, makeBridge(makeState()), {}, undefined, () => {}))
+    await conn.agent.request('initialize', {
+      protocolVersion: PROTOCOL_VERSION,
+      capabilities: {},
+      info: { name: 'test-client', title: 'Test Client', version: '0.0.0' },
+    })
+    const created = await conn.agent.request('session/new', { cwd, mcpServers: [] })
+    const record = core.sessions.get(created.sessionId as never)
+    const onSession = handlers.get('session/event')!
+
+    onSession(record!.agent.session, {
+      type: 'tool/call',
+      seq: 1,
+      time: 1,
+      data: { turn: 1, step: 1, callId: 'c-read', name: 'read', arguments: JSON.stringify({ file_path: `${cwd}src/a.ts`, offset: 3 }) },
+    })
+    const approval = await core.onApproval({
+      agent: record!.agent,
+      toolName: 'read',
+      callId: 'c-read',
+      reason: 'outside workspace',
+    } as never, async () => 'unavailable')
+    onSession(record!.agent.session, {
+      type: 'tool/result',
+      seq: 2,
+      time: 2,
+      data: {
+        turn: 1,
+        step: 1,
+        message: { role: 'tool', id: 'tm-read', toolCallId: 'c-read', content: [{ type: 'text', text: '<content>3: hello</content>' }], source: { kind: 'tool' } },
+      },
+    })
+    await Bun.sleep(50)
+
+    expect(approval).toBe('allowed-once')
+    expect(seenPermission).toMatchObject({
+      title: `Read ${cwd}src/a.ts`,
+      description: 'outside workspace',
+      subject: { type: 'tool_call', toolCall: { title: `Read ${cwd}src/a.ts`, kind: 'read' } },
+    })
+    const toolUpdates = seen.filter(u => u.sessionUpdate === 'tool_call_update')
+    expect(toolUpdates[0]).toMatchObject({
+      toolCallId: 'c-read',
+      title: `Read ${cwd}src/a.ts`,
+      kind: 'read',
+      status: 'in_progress',
+      locations: [{ path: `${cwd}src/a.ts`, line: 3 }],
+    })
+    expect(toolUpdates[1]).toMatchObject({
+      toolCallId: 'c-read',
+      status: 'completed',
+      rawOutput: '<content>3: hello</content>',
+      content: [{ type: 'content', content: { type: 'text', text: '3: hello' } }],
+    })
   })
 })

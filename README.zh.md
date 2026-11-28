@@ -81,6 +81,14 @@ pnpm install
 dsh --profile acp
 ```
 
+还要安装 preset 声明引用、而 `dsh-base` 自己并不依赖的包（均 `0.2.2-rc.5`）：
+`@deepseek-ai/dsh-agent-preset`、`@deepseek-ai/dsh-agent-preset-registry`、
+`@deepseek-ai/dsh-persona`、`@deepseek-ai/dsh-time-context`、`@deepseek-ai/dsh-tool-ask-user`、
+`@deepseek-ai/dsh-terminal`、`@deepseek-ai/dsh-terminal-bash`、`@deepseek-ai/dsh-fs-local`、
+`@deepseek-ai/dsh-tool-bash-persistent`、`@deepseek-ai/dsh-tool-pwsh-persistent`、
+`@deepseek-ai/dsh-tool-str-replace-editor`、`@deepseek-ai/dsh-tool-present`。某个 preset 里有装不起来的行时，启动阶段就会按名字
+报出该 preset 的挂载审计失败，而不是等到第一次 prompt 才失败。
+
 ### B — 本地开发版（link 检出）
 
 创建名为 `acpdev` 的 profile，链接本地源码目录，编辑代码即时生效。
@@ -110,7 +118,7 @@ cd ~/.dsh/profiles/acpdev
 }
 ```
 
-`cordis.yml`、`cordis.patch.yml`、`pnpm-workspace.yaml` 与发布版相同。
+`cordis.yml`、`cordis.patch.yml`、`pnpm-workspace.yaml` 与发布版相同（同样需要上面列出的 preset 依赖包）。
 
 安装并运行：
 
@@ -137,7 +145,7 @@ dsh --profile acpdev
 | session/new、session/prompt、session/cancel | 支持 | 支持 |
 | session/list、session/fork、session/resume、session/close | 支持 | 支持 |
 | session/load | 支持（恢复会话并重放历史） | —（v2 draft 无此方法） |
-| session/set_mode | 支持（`default` / `plan`） | —（v2 draft 无此方法） |
+| session/set_mode | 支持（agent preset id） | —（v2 draft 无此方法） |
 | session/delete | 不支持（dsh 日志仅追加） | 不支持 |
 | session/set_config_option | 不支持 | 支持（mode/model/effort/sandbox） |
 | providers/list | 支持（dsh LLM 路由） | 支持 |
@@ -160,10 +168,11 @@ dsh --profile acpdev
 | dsh durable 事件 | v1 更新 | v2 更新 |
 | --- | --- | --- |
 | `user/message` | `user_message_chunk`（当前 prompt 的被抑制） | `user_message_chunk`（当前 prompt 的被抑制） |
-| `assistant/chunk` 文本增量 | `agent_message_chunk` | `agent_message_chunk` |
-| `assistant/chunk` 推理增量 | `agent_thought_chunk` | `agent_thought_chunk` |
-| `tool/call` | `tool_call` | `tool_call_update` |
-| `tool/result` | `tool_call_update`（含 `rawOutput`） | `tool_call_content_chunk` + `tool_call_update` |
+| `agent/assistant-stream` chunk（实时） | `agent_message_chunk` / `agent_thought_chunk`（按产生顺序） | 同上 |
+| `assistant/message`（仅回放） | `agent_message_chunk` / `agent_thought_chunk` | 同上 |
+| `assistant/attempt` | —（无展示面） | — |
+| `tool/call` | `tool_call`（title/kind/content/locations 来自工具的 presenter） | `tool_call_update`（同上字段） |
+| `tool/result` | `tool_call_update`（含 `rawOutput`、`content`、`locations`） | 先按内容项逐个发 `tool_call_content_chunk`，再发带同样 `content` 与 `rawOutput`/`locations` 的 `tool_call_update` |
 | `todo/write` | `plan` / `plan_removed` | `plan_update` / `plan_removed` |
 | `plan/mode` | `current_mode_update` | —（v2 draft 无 mode 更新） |
 | `session/title` | `session_info_update` | `session_info_update` |
@@ -172,9 +181,64 @@ dsh --profile acpdev
 
 assistant 流式 chunk 使用合成消息 id `assistant-<turn>-<step>`（dsh 流式 chunk 不携带消息身份）。
 
+文本与推理在模型生成过程中就流式发出：dsh 0.2 按 chunk 帧发布 `agent/assistant-stream`
+（`start`/`chunk`/`end`），服务器把文本增量、推理增量与图片块即时转发。durable 的
+`assistant/message` 事件把同样的 chunk 压成一条 `stream` 记录，只在回放历史
+（`session/load`、带 `replayFrom` 的 `session/resume`）时展开——在实时连接上展开会把客户端已收到的
+内容再发一遍。
+
 当前正在驱动的 prompt 的 `user/message` 事件被抑制：客户端发送 `session/prompt` 时已自行显示用户输入，再回显会导致重复。历史 `user/message` 事件（`session/load` 回放时）仍正常流式发送。
 
 v1 `session/prompt` 响应携带 `stopReason` 与当轮 `usage`（`totalTokens`/`inputTokens`/`outputTokens`）；v2 通过 idle `state_update` 传达停止原因（v2 `PromptResponse` 协议上为空对象）。
+
+### 工具调用的展示
+
+dsh 工具自己声明调用的渲染方式（`ToolDefinition.presentCall` / `presentResult`，见
+`@deepseek-ai/dsh-tools`），本服务器把这些视图投影到 ACP 的标准字段上，而不是自造词汇：
+
+| 工具视图 | ACP `tool_call` / `tool_call_update` |
+| --- | --- |
+| `card: 'generic'` | `title`、`kind`，以及视图给出的 `content` 与 `locations` |
+| `card: 'terminal'` | `kind: 'execute'`，命令作 `title`，一行 `description` 作 content；结果的 `output` 成为更新的 content |
+| `card: 'diff'` | `kind: 'edit'`，每个文件一个 `diff` 内容项（路径按会话 `cwd` 解析为绝对路径，ACP 要求如此） |
+| `card: 'read'` | 读取窗口的文本作 content，并给出一条带 `path` + `offset` 的 `locations` |
+| `card: 'search'` | `shape: 'matches'` 时每个文件按首个命中给一条 location；`shape: 'paths'` 时给出无行号的 location |
+
+工具没声明 presenter 时，`kind` 回退到名字启发式，locations 与 diffs 回退到调用参数和结果
+`meta`，因此没有组合任何 presenter 的部署也能正常渲染。结果同时带 `rawOutput`（裁剪后的模型可见
+文本），供偏好纯文本的客户端使用。
+
+location 路径一律是绝对路径：相对路径会经会话 `cwd` 解析，取不到绝对 `cwd` 时直接丢弃，而不是发出
+ACP schema 禁止的形式。
+
+`session/request_permission` 复用待审批调用的 `title` 与 `kind`，理由以 `description`（v2）或
+工具调用上的 text content 项（v1）携带；本地化后的 `displayReason` 优先于原始 `reason`，按进程语言
+（`LC_ALL` / `LANG`，再次 `Intl`）匹配，回退 `en`。
+
+### mode 即 agent preset
+
+`mode` 面就是 dsh 的 **agent preset** 注册表，不是 ACP 的 plan mode。本包以独立 patch 层随 bundle
+发布三个 preset 声明（`presets/standard.patch.yml`、`ptc.patch.yml`、`minimal.patch.yml`）：
+
+| Preset | 组合 |
+| --- | --- |
+| `standard` | 完整编码 agent：文件系统、shell、搜索、skills、plan、goal、子代理、workflow |
+| `ptc` | 同样的组合，但换成 Code Mode 执行器：工具经生成的 SDK 暴露，模型用 `run_code` 一次执行多步 |
+| `minimal` | 只有持久 shell 与 `str_replace_editor` |
+
+因为每个 preset 是该 profile **完整的** agent 组合，`cordis.patch.yml` 会把那些被 preset 重新声明的
+宿主平面行（工具、prompt 段落、委派后端）关掉。留在宿主上它们会作用到每个会话**并叠加** preset 自己
+的行，于是 `minimal` 会话仍会看到 `read`/`glob`/`todo_write`，还会有两个互相竞争的 `persona` 段落。
+注册表本身仍留在宿主平面。
+
+preset 在 agent 创建时就组合（unpublished `setup` 回调），因此：
+
+- `meta.agentPreset` 会随会话头快照下来，`session/load`、`session/resume`、`session/fork` 都按日志
+  记录的 preset 重新组合——历史里的工具调用只产生它的那个组合下才可解释。
+- 切换 mode 走 `AgentPresetRegistry.select`，它会拒绝已经产出过内容的会话：半途换工具集会给历史留下
+  新组合无法解释的调用。
+- 没有 preset registry 的部署（裸 `dsh-base` profile）不组合任何东西，每个会话沿用宿主组合，
+  `listPresets` 此时报告空花名册。
 
 ### 权限
 
@@ -226,9 +290,10 @@ bun run build       # lib/（bun 打包）+ lib/types（tsc 声明）
 ## Known Limitations and Deferred Work（已知限制与后续工作）
 
 - **会话删除不受支持。** dsh 持久化日志仅追加；`session/delete` 被拒绝且不在 capabilities 中声明。
-- **v2 没有 mode 通知面。** `plan/mode` 变化以 `current_mode_update` 到达 v1 客户端；v2 客户端只能通过 `plan_update` 观察计划状态。`session/set_mode` 只维护 ACP 侧的 mode，不强制 dsh 的 plan mode（该状态由模型通过自身工具切换）。
+- **v2 没有 mode 通知面。** `plan/mode` 变化以 `current_mode_update` 到达 v1 客户端；v2 客户端只能通过 `plan_update` 观察计划状态。（`session/set_mode` 承载的是 agent preset id，属另一个面：切 preset 会重新组合 agent，且会话已产出后会被拒绝。）
 - **不发 `usage_update` 通知。** dsh 只报告每步 token 账目、无上下文窗口大小；usage 改由 v1 prompt 响应携带。
-- **v2 `terminal_update` 没有 dsh 数据源。** dsh 终端输出经由工具结果到达。
+- **v2 `terminal_update` 没有 dsh 数据源。** dsh 终端输出经由工具结果到达；终端 presenter 的 `output` 与退出状态改为随 `tool_call_update` 携带。
+- **工具 location 只接受绝对路径。** ACP 将其类型定为 `AbsolutePath`；工具给出相对路径且拿不到绝对会话 `cwd` 时不发 location，而不是发 schema 禁止的路径。
 - **`providers/list` 的 `supported` 为空。** dsh provider 路由不暴露 ACP wire 协议名；provider 均报告为 required。
 - **客户端侧 MCP、NES、document 面不受 dsh 支持**，按上表拒绝或忽略。v2 的 `session/set_config_option` 支持 mode/model/effort/sandbox。
 - `resource_link` 内容渲染为文本而非结构化链接（dsh 没有资源链接块）。

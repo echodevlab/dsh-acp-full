@@ -95,15 +95,16 @@ describe('mapSessionEvent', () => {
       toolCallId: 'c1',
       status: 'completed',
       content: [{ type: 'text', text: 'ok' }],
+      rawOutput: 'ok',
     }])
   })
 
-  test('tool/result 带 meta.diffs → tool_call_update 含 diff content', () => {
+  test('tool/result 带 meta.diffs → tool_call_update 含 diff content 与 locations', () => {
     const updates = mapSessionEvent(event('tool/result', {
       turn: 1,
       step: 1,
       message: { role: 'tool', id: 't1', toolCallId: 'c1', content: [{ type: 'text', text: 'ok' }], source: { kind: 'tool' } },
-      meta: { diffs: [{ path: 'a.txt', oldText: 'old', newText: 'new' }] },
+      meta: { diffs: [{ path: '/proj/a.txt', oldText: 'old', newText: 'new' }] },
     }))
     expect(updates).toEqual([{
       kind: 'tool_call_update',
@@ -111,8 +112,10 @@ describe('mapSessionEvent', () => {
       status: 'completed',
       content: [
         { type: 'text', text: 'ok' },
-        { type: 'diff', path: 'a.txt', oldText: 'old', newText: 'new' },
+        { type: 'diff', path: '/proj/a.txt', oldText: 'old', newText: 'new' },
       ],
+      locations: [{ path: '/proj/a.txt' }],
+      rawOutput: 'ok',
     }])
   })
 
@@ -127,9 +130,29 @@ describe('mapSessionEvent', () => {
       { type: 'text', text: 'created' },
       { type: 'diff', path: 'new.txt', oldText: null, newText: 'fresh\n' },
     ])
+    // 相对路径不上报为 ACP location
+    expect(updates[0]?.locations).toBeUndefined()
   })
 
-  test('tool/result 带 error → tool_call_update failed', () => {
+  test('tool/result 带 read/grep meta → 提取绝对路径 locations', () => {
+    const readUpdate = mapSessionEvent(event('tool/result', {
+      turn: 1,
+      step: 1,
+      message: { role: 'tool', id: 't4', toolCallId: 'c4', content: [{ type: 'text', text: '1: hi' }], source: { kind: 'tool' } },
+      meta: { path: 'C:/repo/a.ts', offset: 12 },
+    }))
+    expect(readUpdate[0]?.locations).toEqual([{ path: 'C:/repo/a.ts', line: 12 }])
+
+    const grepUpdate = mapSessionEvent(event('tool/result', {
+      turn: 1,
+      step: 1,
+      message: { role: 'tool', id: 't5', toolCallId: 'c5', content: [{ type: 'text', text: 'hit' }], source: { kind: 'tool' } },
+      meta: { shape: 'matches', files: [{ path: '/repo/b.ts', matches: [{ lineNumber: 42, line: 'x' }] }] },
+    }))
+    expect(grepUpdate[0]?.locations).toEqual([{ path: '/repo/b.ts', line: 42 }])
+  })
+
+  test('tool/result 带 error → tool_call_update failed（保留调用时 kind，无 content 时回退 error 文本）', () => {
     const updates = mapSessionEvent(event('tool/result', {
       turn: 1,
       step: 1,
@@ -140,9 +163,91 @@ describe('mapSessionEvent', () => {
       kind: 'tool_call_update',
       toolCallId: 'c1',
       status: 'failed',
-      toolKind: 'other',
       content: [{ type: 'text', text: 'boom' }],
+      rawOutput: 'boom',
     }])
+
+    const emptyMsgUpdate = mapSessionEvent(event('tool/result', {
+      turn: 1,
+      step: 1,
+      message: { role: 'tool', id: 't6', toolCallId: 'c6', content: [], isError: true, source: { kind: 'tool' } },
+      error: { name: 'ToolError', code: 'DENIED', reason: 'sandbox denied' },
+    }))
+    expect(emptyMsgUpdate).toEqual([{
+      kind: 'tool_call_update',
+      toolCallId: 'c6',
+      status: 'failed',
+      content: [{ type: 'text', text: 'sandbox denied' }],
+      rawOutput: 'sandbox denied',
+    }])
+  })
+
+  test('tool/call 与 tool/result 消费 ToolCallView / ToolResultView 并用 cwd 解析相对路径', () => {
+    const callUpdates = mapSessionEvent(event('tool/call', {
+      turn: 1,
+      step: 1,
+      callId: 'c-edit',
+      name: 'edit',
+      arguments: '{"file_path":"src/a.ts","old_string":"x","new_string":"y"}',
+    }), {
+      cwd: 'C:/repo',
+      callView: {
+        card: 'diff',
+        title: 'Edit src/a.ts',
+        diffs: [{ path: 'src/a.ts', oldText: 'x', newText: 'y' }],
+        locations: [{ path: 'src/a.ts' }],
+      },
+    })
+    expect(callUpdates).toEqual([{
+      kind: 'tool_call',
+      toolCallId: 'c-edit',
+      title: 'Edit src/a.ts',
+      toolKind: 'edit',
+      status: 'in_progress',
+      name: 'edit',
+      rawInput: { file_path: 'src/a.ts', old_string: 'x', new_string: 'y' },
+      content: [{ type: 'diff', path: 'C:\\repo\\src\\a.ts'.replaceAll('\\', process.platform === 'win32' ? '\\' : '/'), oldText: 'x', newText: 'y' }],
+      locations: [{ path: 'C:\\repo\\src\\a.ts'.replaceAll('\\', process.platform === 'win32' ? '\\' : '/') }],
+    }])
+
+    const termCall = mapSessionEvent(event('tool/call', {
+      turn: 1,
+      step: 1,
+      callId: 'c-sh',
+      name: 'pwsh',
+      arguments: '{"command":"echo hi","description":"Print greeting"}',
+    }), {
+      callView: { card: 'terminal', title: 'echo hi', description: 'Print greeting' },
+    })
+    expect(termCall).toEqual([{
+      kind: 'tool_call',
+      toolCallId: 'c-sh',
+      title: 'echo hi',
+      toolKind: 'execute',
+      status: 'in_progress',
+      name: 'pwsh',
+      rawInput: { command: 'echo hi', description: 'Print greeting' },
+      content: [{ type: 'text', text: 'Print greeting' }],
+    }])
+
+    const readResult = mapSessionEvent(event('tool/result', {
+      turn: 1,
+      step: 1,
+      message: { role: 'tool', id: 't-read', toolCallId: 'c-read', content: [{ type: 'text', text: '<path>a.ts</path>\n<content>\n1: hi\n</content>' }], source: { kind: 'tool' } },
+    }), {
+      cwd: 'C:/repo',
+      resultView: {
+        card: 'read',
+        path: 'src/a.ts',
+        offset: 5,
+        lines: [{ number: 5, text: 'hi' }],
+        totalLines: 10,
+        content: [{ type: 'text', text: '5: hi' }],
+      },
+    })
+    expect(readResult[0]?.content).toEqual([{ type: 'text', text: '5: hi' }])
+    expect(readResult[0]?.locations?.[0]?.line).toBe(5)
+    expect(readResult[0]?.locations?.[0]?.path).toContain('a.ts')
   })
 
   test('todo/write → plan', () => {
@@ -210,9 +315,13 @@ describe('stopReasonFor', () => {
 describe('toolKindFor', () => {
   test('名字启发式', () => {
     expect(toolKindFor('shell')).toBe('execute')
+    expect(toolKindFor('pwsh')).toBe('execute')
     expect(toolKindFor('read_file')).toBe('read')
     expect(toolKindFor('grep')).toBe('search')
+    expect(toolKindFor('glob')).toBe('search')
     expect(toolKindFor('write_file')).toBe('edit')
+    expect(toolKindFor('delete_file')).toBe('delete')
+    expect(toolKindFor('move_file')).toBe('move')
     expect(toolKindFor('fetch_url')).toBe('fetch')
     expect(toolKindFor('todo_write')).toBe('think')
     expect(toolKindFor('mystery_tool')).toBe('other')

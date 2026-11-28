@@ -1,14 +1,15 @@
 /** 连接核心：会话注册表、事件接线、权限桥、turn 结算与连接清理。@module dsh-acp-full/server/core */
 
-import type { StopReason } from '@agentclientprotocol/sdk'
+import type { StopReason, ToolKind } from '@agentclientprotocol/sdk'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentHandle, AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ReasoningEffortId } from '@deepseek-ai/dsh-llm/brand'
 import type { Session, SessionEvent, SessionId as SessionIdType } from '@deepseek-ai/dsh-session'
+import type { ToolCallView, ToolResultView, ToolsService } from '@deepseek-ai/dsh-tools'
 import type { ApprovalOutcome, ApprovalRequest } from '@deepseek-ai/dsh-user-approval'
 import type { SessionSelection } from './config-options.ts'
-import { assistantMessageId, mapSessionEvent, stopReasonFor, type NeutralUpdate } from './mapping.ts'
+import { assistantMessageId, mapSessionEvent, parseToolArguments, stopReasonFor, toolKindFor, type NeutralUpdate } from './mapping.ts'
 
 /** 与版本无关的 client 调用面（v1/v2 AgentContext 均满足）。 */
 export interface AcpClientCall {
@@ -25,6 +26,13 @@ export type EmitFn = (sessionId: SessionIdType, updates: readonly NeutralUpdate[
  */
 export type ProtocolGeneration = 1 | 2
 
+export interface ToolCallCacheEntry {
+  name: string
+  args: unknown
+  title?: string
+  kind?: ToolKind
+}
+
 export interface SessionRecord {
   sessionId: SessionIdType
   agent: Agent
@@ -39,6 +47,8 @@ export interface SessionRecord {
    * （客户端发 prompt 时已自行显示，回显会导致重复）。turn 结束后清除。
    */
   suppressUserMessageId: string | null
+  /** 按 callId 暂存已开始的工具调用（供 result presenter 与审批窗口对齐 title/kind）。 */
+  toolCalls: Map<string, ToolCallCacheEntry>
 }
 
 export interface Inflight {
@@ -59,6 +69,59 @@ export interface AcceptedPrompt {
 
 /** dsh 的 StopReason 是 merge-extensible union，这里只约束已实现的字面量。 */
 type PromptOutcomeDefaultless = PromptOutcome
+
+/**
+ * 从环境变量或 Intl 解析当前运行时语言标签（如 `zh-CN`）。
+ */
+function resolveLocaleTag(): string {
+  const env = process.env.LC_ALL ?? process.env.LC_MESSAGES ?? process.env.LANG
+  if (env !== undefined) {
+    const cleaned = env.split('.')[0]?.trim() ?? ''
+    if (cleaned.length > 0 && cleaned !== 'C' && cleaned !== 'POSIX') {
+      return cleaned.replaceAll('_', '-')
+    }
+  }
+  return Intl.DateTimeFormat().resolvedOptions().locale
+}
+
+/** 从本地化映射中按语言标签挑出非空文本（完整标签 → 主语言 → `en` → 首个非空值）。 */
+function pickDisplayReason(displayReason: Record<string, string>, locale: string): string | undefined {
+  const entries = new Map<string, string>()
+  for (const [key, value] of Object.entries(displayReason)) {
+    if (typeof value === 'string') {
+      const trimmed = value.trim()
+      if (trimmed.length > 0) entries.set(key.toLowerCase(), trimmed)
+    }
+  }
+  if (entries.size === 0) return undefined
+  const normalized = locale.trim().toLowerCase().replaceAll('_', '-')
+  const primary = normalized.split('-')[0] ?? ''
+  for (const candidate of [normalized, primary, 'en']) {
+    if (candidate.length === 0) continue
+    const match = entries.get(candidate)
+    if (match !== undefined) return match
+  }
+  return entries.values().next().value
+}
+
+/**
+ * 从审批请求中解析展示给用户的理由文本。
+ * 优先取与语言匹配的 `displayReason`（回退 `en`），缺省取 `reason`。
+ * @param req - dsh 审批请求。
+ * @param locale - 可选 BCP-47 语言标签（测试用，缺省读当前运行时 locale）。
+ * @returns 非空理由文本，或 undefined。
+ */
+export function approvalReason(req: Pick<ApprovalRequest, 'reason' | 'displayReason'>, locale = resolveLocaleTag()): string | undefined {
+  if (req.displayReason !== undefined) {
+    const localized = pickDisplayReason(req.displayReason, locale)
+    if (localized !== undefined) return localized
+  }
+  if (typeof req.reason === 'string') {
+    const trimmed = req.reason.trim()
+    if (trimmed.length > 0) return trimmed
+  }
+  return undefined
+}
 
 /**
  * 单个 ACP 连接的核心状态与接线。
@@ -129,6 +192,7 @@ export class ConnectionCore {
       disposeRequestHook: null,
       usage: { input: 0, output: 0 },
       suppressUserMessageId: null,
+      toolCalls: new Map(),
     }
     this.applyModelSelection(record, selection)
     this.sessions.set(record.sessionId, record)
@@ -198,7 +262,7 @@ export class ConnectionCore {
         }
       }
       // 回放历史：实时流已经过去，只能从持久化事件里展开增量。
-      const updates = mapSessionEvent(event, { expandStream: true })
+      const updates = this.mapEventForRecord(record, event, true)
       if (updates.length === 0) continue
       await this.emit(record.sessionId, updates)
     }
@@ -272,6 +336,7 @@ export class ConnectionCore {
       inflight.reject(new Error('session closed'))
     }
     record.disposeRequestHook?.()
+    record.toolCalls?.clear()
     await record.handle.dispose()
   }
 
@@ -323,8 +388,8 @@ export class ConnectionCore {
   /**
    * 一次审批请求的 wire 主体（不含 options）：按协商的协议代生成。
    *
-   * v1 wire：`sessionId` + 顶层 `toolCall`。
-   * v2 draft wire：`sessionId` + `title` + `subject: { type: 'tool_call', toolCall }`，
+   * v1 wire：`sessionId` + 顶层 `toolCall`（有理由时附带 `toolCall.content`）。
+   * v2 draft wire：`sessionId` + `title` + 可选 `description` + `subject: { type: 'tool_call', toolCall }`，
    * `title` 是必填字段、顶层 `toolCall` 不再存在。用 v1 结构请求 v2 客户端会被
    * schema 拒绝（Invalid params），审批随之落空。
    * @param record - 请求所属会话。
@@ -332,17 +397,31 @@ export class ConnectionCore {
    * @returns 可直接上线的请求主体。
    */
   private permissionRequest(record: SessionRecord, req: ApprovalRequest): Record<string, unknown> {
+    const reason = approvalReason(req)
+    const cached = req.callId !== undefined ? record.toolCalls?.get(req.callId) : undefined
+    const title = cached?.title ?? req.toolName
     const toolCall = {
       toolCallId: req.callId ?? `approval-${Date.now()}`,
-      title: req.toolName,
+      title,
       name: req.toolName,
-      kind: 'other',
+      kind: cached?.kind ?? toolKindFor(req.toolName),
       status: 'pending',
     }
     if (this.protocolGeneration === 2) {
-      return { sessionId: record.sessionId, title: req.toolName, subject: { type: 'tool_call', toolCall } }
+      return {
+        sessionId: record.sessionId,
+        title,
+        ...(reason !== undefined ? { description: reason } : {}),
+        subject: { type: 'tool_call', toolCall },
+      }
     }
-    return { sessionId: record.sessionId, toolCall }
+    return {
+      sessionId: record.sessionId,
+      toolCall: {
+        ...toolCall,
+        ...(reason !== undefined ? { content: [{ type: 'content', content: { type: 'text', text: reason } }] } : {}),
+      },
+    }
   }
 
   private recordFor(agent: Agent): SessionRecord | undefined {
@@ -350,6 +429,53 @@ export class ConnectionCore {
       if (record.agent === agent) return record
     }
     return undefined
+  }
+
+  private mapEventForRecord(record: SessionRecord, event: SessionEvent, expandStream: boolean): NeutralUpdate[] {
+    const cwd = record.agent.session.header?.cwd
+    const tools = this.ctx.get('tools') as ToolsService | undefined
+    const getTool = typeof tools?.get === 'function' ? tools.get.bind(tools) : undefined
+
+    if (event.type === 'tool/call') {
+      const { callId, name, arguments: raw } = event.data
+      const args = parseToolArguments(raw)
+      let callView: ToolCallView | undefined
+      if (getTool) {
+        try {
+          callView = getTool(name, record.agent)?.presentCall?.(args)
+        } catch (error) {
+          this.logger(`tool presentCall failed for ${name}: ${String(error)}`)
+        }
+      }
+      const updates = mapSessionEvent(event, { expandStream, cwd, callView })
+      const first = updates[0]
+      if (first?.kind === 'tool_call') {
+        record.toolCalls?.set(callId, { name, args, title: first.title, kind: first.toolKind })
+      }
+      return updates
+    }
+
+    if (event.type === 'tool/result') {
+      const { message, error } = event.data
+      const cached = record.toolCalls?.get(message.toolCallId)
+      record.toolCalls?.delete(message.toolCallId)
+      let resultView: ToolResultView | undefined
+      if (cached && getTool) {
+        try {
+          const meta = (event.data as { meta?: unknown }).meta
+          resultView = getTool(cached.name, record.agent)?.presentResult?.(cached.args, {
+            content: [...message.content],
+            isError: error !== undefined || message.isError === true,
+            ...(meta !== undefined ? { meta: meta as never } : {}),
+          })
+        } catch (error) {
+          this.logger(`tool presentResult failed for ${cached.name}: ${String(error)}`)
+        }
+      }
+      return mapSessionEvent(event, { expandStream, cwd, resultView })
+    }
+
+    return mapSessionEvent(event, { expandStream, cwd })
   }
 
   private async onSessionEvent(session: Session, event: SessionEvent): Promise<void> {
@@ -362,7 +488,7 @@ export class ConnectionCore {
         record.usage.output += usage.outputTokens
       }
     }
-    const updates: NeutralUpdate[] = mapSessionEvent(event)
+    const updates: NeutralUpdate[] = this.mapEventForRecord(record, event, false)
     // 抑制当前 drive 用户消息的回显（客户端发 prompt 时已自行显示）。
     if (record.suppressUserMessageId !== null) {
       for (let i = updates.length - 1; i >= 0; i--) {
