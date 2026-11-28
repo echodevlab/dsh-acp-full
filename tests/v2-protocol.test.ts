@@ -163,7 +163,6 @@ describe('ACP v2 协议', () => {
     const response = await conn.agent.request('providers/list', {})
     expect(response.providers).toEqual([{
       providerId: 'deepseek',
-      name: 'DeepSeek',
       supported: [],
       required: true,
     }])
@@ -195,18 +194,20 @@ describe('ACP v2 协议', () => {
     })).rejects.toThrow()
   })
 
-  test('session/set_config_option 接受省略 type 判别的载荷（T3 Code 习惯）', async () => {
+  test('session/set_config_option 接受省略 type 判别的载荷（客户端兼容）', async () => {
+    // ACP v2 draft 把取值建模为带 type 判别的 union；多数客户端（含 T3 Code）沿 v1
+    // 习惯直接发 { sessionId, configId, value }。v2.ts 的 parser 与 wire 层都会补齐
+    // 判别，因此裸值必须被接受而不是判成 Invalid params。
     const { conn } = connect()
     await initialize(conn)
     const created = await conn.agent.request('session/new', { cwd, mcpServers: [] })
-    // ACP v2 把取值建模为带 type 判别的 union；客户端沿 v1 习惯直接发裸值。
     const response = await conn.agent.request('session/set_config_option', {
       sessionId: created.sessionId,
       configId: 'model',
-      value: 'deepseek/deepseek-chat',
+      value: 'deepseek/deepseek-reasoner',
     } as never)
-    const modelOption = response.configOptions.find((o: { configId: string }) => o.configId === 'model')
-    expect(modelOption.currentValue).toBe('deepseek/deepseek-chat')
+    const modelOption = response.configOptions.find((option: { configId: string }) => option.configId === 'model')
+    expect(modelOption.currentValue).toBe('deepseek/deepseek-reasoner')
   })
 
   test('session/resume 按 replayFrom:start 回放完整历史', async () => {
@@ -240,8 +241,9 @@ describe('ACP v2 协议', () => {
     } as never)).rejects.toThrow()
   })
 
-  test('有 permissionPresets 时以预设取代独立 sandbox 选项', async () => {
-    // 两个控件会覆盖同一份状态，因此只能出现其一。
+  test('有 permissionPresets 时 sandbox 与 permission 同时公布', async () => {
+    // 两者写同一份旋钮状态，但客户端各写各的表面：只公布其一会让另一侧的写入
+    // 落到未公布的 id 上被静默跳过（T3 Code 的 Full access 就是这样失效的）。
     const state = makeState()
     const bridge = makeBridge(state)
     const withPresets = {
@@ -264,10 +266,12 @@ describe('ACP v2 协议', () => {
     const created = await conn.agent.request('session/new', { cwd, mcpServers: [] })
     const ids = created.configOptions.map(o => o.configId)
     expect(ids).toContain('permission')
-    expect(ids).not.toContain('sandbox')
+    expect(ids).toContain('sandbox')
     const permission = created.configOptions.find(o => o.configId === 'permission')
     expect(permission?.currentValue).toBe('workspace-write')
     expect(permission?.options.map(o => o.value)).toContain('auto')
+    const sandbox = created.configOptions.find(o => o.configId === 'sandbox')
+    expect(sandbox?.currentValue).toBe('read-only')
   })
 
   test('session/set_config_option 切换权限预设走预设写路径', async () => {
@@ -297,10 +301,85 @@ describe('ACP v2 协议', () => {
       sessionId: created.sessionId,
       configId: 'permission',
       value: 'auto',
-    } as never)
+      type: 'id',
+    })
     const permission = response.configOptions.find(o => o.configId === 'permission')
     expect(permission?.currentValue).toBe('auto')
     expect(state.permissionSwitches).toEqual([{ preset: 'auto' }])
+  })
+
+  test('有权限预设时 sandbox 写入仍然生效（T3 Code Full access 回归）', async () => {
+    // 缺陷：有 permissionPresets 时服务端只公布 permission，T3 Code 的
+    // Full access 写的是未公布的 `sandbox`，被客户端静默跳过，会话仍停在预设的
+    // sandbox 上。sandbox 必须始终可写，且写入后事件日志里的值就是它的回报值。
+    const state = makeState()
+    const bridge = makeBridge(state)
+    const withPresets = {
+      ...bridge,
+      permissionPresets: () => ({
+        presets: [
+          { value: 'workspace-write', name: 'Workspace write' },
+          { value: 'danger-full-access', name: 'Full access' },
+        ],
+        current: 'workspace-write',
+      }),
+      setPermissionPreset: (session: unknown, preset: string) => {
+        state.permissionSwitches.push({ session, preset })
+      },
+    } as unknown as typeof bridge
+    const app = createV2App(makeCore(state), withPresets, {}, undefined, () => {})
+    const conn = client().connect(app)
+    await initialize(conn)
+    const created = await conn.agent.request('session/new', { cwd, mcpServers: [] })
+    const response = await conn.agent.request('session/set_config_option', {
+      sessionId: created.sessionId,
+      configId: 'sandbox',
+      value: 'danger-full-access',
+      type: 'id',
+    })
+    // 写入必须落到真实的 sandbox/mode 事件（fake 以 sandboxKnob 代表事件日志）。
+    expect(state.sandboxKnob).toBe('danger-full-access')
+    // 回报值必须与刚写入的值一致，客户端据此判断开关是否生效。
+    const sandbox = response.configOptions.find((o: { configId: string }) => o.configId === 'sandbox')
+    expect(sandbox?.currentValue).toBe('danger-full-access')
+    // 走的是旋钮写路径，不是打包预设写路径。
+    expect(state.permissionSwitches).toEqual([])
+  })
+
+  test('切换权限预设后 sandbox 选项回报预设写入的旋钮值', async () => {
+    // permission 预设内部写 sandbox/mode 事件；同一响应里的 sandbox 选项必须
+    // 反映它，否则客户端看到两个控件各说各话。
+    const state = makeState()
+    const bridge = makeBridge(state)
+    const withPresets = {
+      ...bridge,
+      permissionPresets: () => ({
+        presets: [
+          { value: 'workspace-write', name: 'Workspace write' },
+          { value: 'danger-full-access', name: 'Full access' },
+        ],
+        current: state.sandboxKnob === 'danger-full-access' ? 'danger-full-access' : 'workspace-write',
+      }),
+      setPermissionPreset: (_session: unknown, preset: string) => {
+        state.permissionSwitches.push({ preset })
+        state.sandboxKnob = preset === 'danger-full-access' ? 'danger-full-access' : 'workspace-write'
+      },
+    } as unknown as typeof bridge
+    const app = createV2App(makeCore(state), withPresets, {}, undefined, () => {})
+    const conn = client().connect(app)
+    await initialize(conn)
+    const created = await conn.agent.request('session/new', { cwd, mcpServers: [] })
+    const response = await conn.agent.request('session/set_config_option', {
+      sessionId: created.sessionId,
+      configId: 'permission',
+      value: 'danger-full-access',
+      type: 'id',
+    })
+    expect(state.permissionSwitches).toEqual([{ preset: 'danger-full-access' }])
+    const sandbox = response.configOptions.find((o: { configId: string }) => o.configId === 'sandbox')
+    expect(sandbox?.currentValue).toBe('danger-full-access')
+    const permission = response.configOptions.find((o: { configId: string }) => o.configId === 'permission')
+    expect(permission?.currentValue).toBe('danger-full-access')
   })
 
   test('未声明的方法返回 -32601 method not found', async () => {

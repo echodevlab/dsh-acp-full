@@ -12,7 +12,7 @@ import type { AcpFullConfig, ClientRuntimeMode } from '../types.ts'
 import { DshBridge } from './bridge.ts'
 import { acpPromptToUserMessage, resolveNeutralContent } from './content.ts'
 import {
-  applyConfigOption, descriptorsToV2, sessionConfigDescriptors, MODE_CONFIG_ID, PERMISSION_CONFIG_ID,
+  applyConfigOption, descriptorsToV2, sessionConfigDescriptors, MODE_CONFIG_ID, PERMISSION_CONFIG_ID, SANDBOX_CONFIG_ID,
   type EffortOptionValue, type ModelSelection, type PermissionPresetEntry, type PresetEntry, type ProviderModels, type SessionSelection,
 } from './config-options.ts'
 import { type AcpClientCall, ConnectionCore } from './core.ts'
@@ -55,7 +55,7 @@ const PACKAGE_VERSION = '0.2.1'
  *
  * ACP v2 draft 把取值建模为带 `type` 判别的 union（`type: 'id'` / `type: 'boolean'`），
  * 而多数客户端（含 T3 Code）沿 v1 习惯直接发 `{ sessionId, configId, value }`。
- * SDK 的严格 schema 会把这种载荷判成 Invalid params，配置切换全部失败。
+ * SDK 1.3 的严格 schema 会把这种载荷判成 Invalid params，配置切换全部失败。
  * 这里把裸字符串补成 `type: 'id'`、裸布尔补成 `type: 'boolean'`，其余交给 SDK 校验。
  * @param raw - 原始 JSON-RPC params。
  * @returns 补齐判别后的请求参数。
@@ -105,8 +105,8 @@ async function resolveInitialSelection(
   }
   const rawEfforts = await bridge.resolveModelReasoning(provider, model)
   const efforts: EffortOptionValue[] = rawEfforts.map(e => ({ value: e.id, name: e.name, ...(e.description !== undefined ? { description: e.description } : {}) }))
-  // 有 permissionPresets 时由它决定 sandbox/approval，选项面以预设为准。
-  const permission = session === undefined ? undefined : bridge.permissionPresets(session)
+  // 有 permissionPresets 时它给出打包选择器；部署可显式关闭（此时只有 sandbox 旋钮）。
+  const permission = session === undefined ? undefined : bridge.permissionOption(session)
   return { selection, presets, providers, efforts, sandboxModes, ...(permission !== undefined ? { permission } : {}) }
 }
 
@@ -305,8 +305,8 @@ export function createV2App(
     }
     const record = core.register(handle, selection)
     // permissionPresets 读的是会话旋钮状态，必须在 register 之后、用真实 session 取。
-    const permission = bridge.exposesPermissionOption() ? bridge.permissionPresets(record.agent.session) : undefined
-    return { sessionId: record.sessionId, configOptions: descriptorsToV2(sessionConfigDescriptors(record.selection, presets, providers, efforts, sandboxModes, permission)) }
+    const permission = bridge.permissionOption(record.agent.session)
+    return { sessionId: record.sessionId, configOptions: descriptorsToV2(sessionConfigDescriptors(bridge.refreshSelection(record), presets, providers, efforts, sandboxModes, permission)) }
   })
 
   app.onRequest('session/prompt', async ({ params }) => {
@@ -383,8 +383,8 @@ export function createV2App(
       bridge.resolveModelReasoning(record.selection.model.provider, record.selection.model.model),
     ])
     const efforts: EffortOptionValue[] = rawEfforts.map(e => ({ value: e.id, name: e.name, ...(e.description !== undefined ? { description: e.description } : {}) }))
-    const permission = bridge.permissionPresets(record.agent.session)
-    return { sessionId: record.sessionId, configOptions: descriptorsToV2(sessionConfigDescriptors(record.selection, presets, providers, efforts, sandboxModes, permission)) }
+    const permission = bridge.permissionOption(record.agent.session)
+    return { sessionId: record.sessionId, configOptions: descriptorsToV2(sessionConfigDescriptors(bridge.refreshSelection(record), presets, providers, efforts, sandboxModes, permission)) }
   })
 
   app.onRequest('session/resume', async ({ params }) => {
@@ -406,8 +406,8 @@ export function createV2App(
       }
       await core.replay(record, handle.agent.session.snapshotEvents())
     }
-    const permission = bridge.permissionPresets(record.agent.session)
-    return { configOptions: descriptorsToV2(sessionConfigDescriptors(record.selection, presets, providers, efforts, sandboxModes, permission)) }
+    const permission = bridge.permissionOption(record.agent.session)
+    return { configOptions: descriptorsToV2(sessionConfigDescriptors(bridge.refreshSelection(record), presets, providers, efforts, sandboxModes, permission)) }
   })
 
   app.onRequest('session/close', async ({ params }) => {
@@ -418,29 +418,32 @@ export function createV2App(
     const record = core.get(SessionId(params.sessionId))
     if (!record) throw new Error(`unknown session ${params.sessionId}`)
     // permission 预设走自己的写路径（一次写 sandbox + approval 两个旋钮），
-    // 不经过 applyConfigOption 的会话选择。
+    // 不经过 applyConfigOption 的会话选择。它写的 sandbox 旋钮与独立 sandbox
+    // 选项是同一份状态：写完后 selection 必须重新从会话日志解析，否则同一响应
+    // 里的 sandbox 选项会回报写之前的值（客户端据此判断「没生效」）。
     if (params.configId === PERMISSION_CONFIG_ID) {
       if (typeof params.value !== 'string') throw new Error('permission preset requires a string value')
       bridge.setPermissionPreset(record.agent.session, params.value)
-      const presetsNow = bridge.permissionPresets(record.agent.session)
+      const presetsNow = bridge.permissionOption(record.agent.session)
       const [presetsAfter, providersAfter, effortsAfter] = await Promise.all([
         bridge.listPresets(),
         bridge.listAllModels(),
         bridge.resolveModelReasoning(record.selection.model.provider, record.selection.model.model),
       ])
       const effortValues: EffortOptionValue[] = effortsAfter.map(e => ({ value: e.id, name: e.name, ...(e.description !== undefined ? { description: e.description } : {}) }))
-      return { configOptions: descriptorsToV2(sessionConfigDescriptors(record.selection, presetsAfter, providersAfter, effortValues, bridge.sandboxModes(), presetsNow)) }
+      return { configOptions: descriptorsToV2(sessionConfigDescriptors(bridge.refreshSelection(record), presetsAfter, providersAfter, effortValues, bridge.sandboxModes(), presetsNow)) }
     }
-    const next = applyConfigOption(record.selection, params.configId, params.value as string | boolean)
+    const next = applyConfigOption(bridge.refreshSelection(record), params.configId, params.value as string | boolean)
     if (next === null) throw new Error(`unsupported config option ${params.configId} or value ${String(params.value)}`)
     // mode 切换：经 registry.select 重新组合（写 agent-preset/selected 日志；已产出
     // 的会话会被拒绝）。selectPreset 同时把实际生效的 id 写回 record.selection。
     if (params.configId === MODE_CONFIG_ID && next.mode !== record.selection.mode) {
       await bridge.selectPreset(record, next.mode)
     }
-    // sandbox 切换：追加 sandbox/mode 事件到会话日志
-    if (params.configId === 'sandbox' && next.sandbox !== record.selection.sandbox) {
-      try { bridge.setSandboxMode(record.agent.session, next.sandbox!) } catch (error) { logger(`sandbox switch failed: ${String(error)}`) }
+    // sandbox 切换：追加 sandbox/mode 事件到会话日志。写失败必须让客户端看到错误，
+    // 静默吞掉会让面板显示新档位而会话仍跑在旧档位上。
+    if (params.configId === SANDBOX_CONFIG_ID && next.sandbox !== record.selection.sandbox) {
+      bridge.setSandboxMode(record.agent.session, next.sandbox!)
     }
     // model/effort 必须经 agent.model.select() 落地为持久选择：0.2 在 step
     // preparation 之后拒绝再从 agent/request 改写 reasoningEffort。
@@ -452,8 +455,8 @@ export function createV2App(
       bridge.resolveModelReasoning(next.model.provider, next.model.model),
     ])
     const efforts: EffortOptionValue[] = rawEfforts.map(e => ({ value: e.id, name: e.name, ...(e.description !== undefined ? { description: e.description } : {}) }))
-    const permission = bridge.permissionPresets(record.agent.session)
-    return { configOptions: descriptorsToV2(sessionConfigDescriptors(next, presets, providers, efforts, bridge.sandboxModes(), permission)) }
+    const permission = bridge.permissionOption(record.agent.session)
+    return { configOptions: descriptorsToV2(sessionConfigDescriptors(bridge.refreshSelection(record), presets, providers, efforts, bridge.sandboxModes(), permission)) }
   })
 
   // ACP: an unadvertised method answers -32601 so clients see an unsupported

@@ -13,6 +13,7 @@ import type { PermissionPresetService } from '@deepseek-ai/dsh-permission-preset
 import type { AgentPresetRegistry } from '@deepseek-ai/dsh-agent-preset-registry'
 import type { SessionRecord } from './core.ts'
 import type { PermissionPresetEntry } from './config-options.ts'
+import type { SessionSelection } from './config-options.ts'
 import type { AcpFullConfig, ClientRuntimeMode } from '../types.ts'
 import type { ModelSelection } from './config-options.ts'
 
@@ -237,14 +238,17 @@ export class DshBridge {
 
   /**
    * 列出 dsh LLM provider 路由。
+   *
+   * ACP 的 `ProviderInfo` 只有 providerId/supported/required/current 四个字段，没有
+   * `name`；多塞一个字段会被 SDK 的严格 schema 判为非法载荷。显示名由客户端按 id
+   * 自行渲染，因此这里不把 dsh 的显示名带进 wire。
    * @returns ACP provider 条目；dsh 不暴露 wire 协议，故 supported 为空、provider 均为必需。
    */
-  listProviders(): { providerId: string; name: string; supported: string[]; required: boolean }[] {
+  listProviders(): { providerId: string; supported: string[]; required: boolean }[] {
     const llm = this.ctx.get('llm') as { listProviders?: () => { id: string; name: string }[] } | undefined
     if (!llm?.listProviders) return []
     return llm.listProviders().map(provider => ({
       providerId: provider.id,
-      name: provider.name,
       supported: [],
       required: true,
     }))
@@ -373,8 +377,9 @@ export class DshBridge {
    * 读取权限预设：进程级可选项与会话当前生效值。
    *
    * dsh 的 `permissionPresets` 把 sandbox 与 approval 打包成一次选择；未组合该服务
-   * 时返回 undefined，调用方回退到独立的 sandbox 选项。`current` 可能是 `custom`
-   * （旋钮组合不匹配任何预设）——它可用于展示，但不可作为切换目标。
+   * 时返回 undefined。`current` 可能是 `custom`（旋钮组合不匹配任何预设）——它可用于
+   * 展示，但不可作为切换目标。sandbox 旋钮本身另由 {@link SANDBOX_CONFIG_ID}
+   * 这一独立选项公布，两者写同一份状态（见 {@link permissionOption}）。
    * @param session - 目标会话。
    * @returns 可选项与当前值，或 undefined（无该服务）。
    */
@@ -432,10 +437,25 @@ export class DshBridge {
 
   /**
    * 是否向客户端暴露 `permission` config option。
-   * 配置了 runtime mode 映射并显式关闭时，权限完全由客户端档位驱动。
+   * 配置了 runtime mode 映射并显式关闭时，权限预设完全不公布（sandbox 选项仍在，
+   * 因为它是旋钮级选择而不是打包选择器）。
    */
   exposesPermissionOption(): boolean {
     return this.config.exposePermissionOption !== false
+  }
+
+  /**
+   * 读取一个会话当前**应当公布**的权限预设（可选）。
+   *
+   * 把两个约束收在一处：部署可用 `exposePermissionOption: false` 关掉打包选择器；
+   * 未组合 `permissionPresets` 时也没有预设可列。无论哪种情况，独立的 sandbox 选项
+   * 都仍然公布——选项面由 {@link sessionConfigDescriptors} 统一决定。
+   * @param session - 目标会话。
+   * @returns 可选项与当前值，或 undefined（不公布）。
+   */
+  permissionOption(session: Session): { presets: readonly PermissionPresetEntry[]; current: string } | undefined {
+    if (!this.exposesPermissionOption()) return undefined
+    return this.permissionPresets(session)
   }
 
   /** 全部可选的 sandbox 模式（config option 用）。 */
@@ -453,6 +473,21 @@ export class DshBridge {
     const policy = this.ctx.get('sandboxPolicy') as SandboxPolicyService | undefined
     if (!policy) return undefined
     return policy.resolve({ session }).mode
+  }
+
+  /**
+   * 从会话日志重读选择里可变的旋钮字段（sandbox）并写回记录。
+   *
+   * permission 预设与独立的 sandbox 选项写的是同一份旋钮状态，任一侧被切换后
+   * `record.selection.sandbox` 都会过期。config option 必须公布**实际生效**的值，
+   * 写路径也必须拿实际值做比较（否则会跳过一次真正需要的写入）。
+   * @param record - 目标会话记录。
+   * @returns 刷新后的选择（无 sandbox 服务时 sans 该字段）。
+   */
+  refreshSelection(record: SessionRecord): SessionSelection {
+    const sandbox = this.resolveSandboxMode(record.agent.session) ?? record.selection.sandbox
+    record.selection = { ...record.selection, ...(sandbox !== undefined ? { sandbox } : {}) }
+    return record.selection
   }
 
   /**

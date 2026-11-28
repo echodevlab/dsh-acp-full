@@ -13,7 +13,7 @@ import { DshBridge } from './bridge.ts'
 import { acpPromptToUserMessage, resolveNeutralContent } from './content.ts'
 import {
   applyConfigOption, descriptorsToV1,
-  sessionConfigDescriptors, MODE_CONFIG_ID, PERMISSION_CONFIG_ID,
+  sessionConfigDescriptors, MODE_CONFIG_ID, PERMISSION_CONFIG_ID, SANDBOX_CONFIG_ID,
   type EffortOptionValue, type ModelSelection, type PermissionPresetEntry, type PresetEntry, type ProviderModels, type SessionSelection,
 } from './config-options.ts'
 import { type AcpClientCall, ConnectionCore } from './core.ts'
@@ -262,7 +262,7 @@ export function createV1App(
       try { bridge.setSandboxMode(handle.agent.session, config.sandbox) } catch (error) { logger(`sandbox override failed: ${String(error)}`) }
     }
     const record = core.register(handle, selection)
-    return { sessionId: record.sessionId as AcpSessionId, ...sessionSetupExtras(record.selection, presets, providers, efforts, sandboxModes, config) }
+    return { sessionId: record.sessionId as AcpSessionId, ...sessionSetupExtras(bridge.refreshSelection(record), presets, providers, efforts, sandboxModes, config, bridge.permissionOption(record.agent.session)) }
   })
 
   app.onRequest('session/load', async ({ params }) => {
@@ -281,7 +281,7 @@ export function createV1App(
     const record = core.register(handle, { ...selection, ...(resumedSandbox !== undefined ? { sandbox: resumedSandbox } : {}) })
     // ACP 协议：session/load MUST replay 整个对话历史（session/update 通知）。
     await core.replay(record, handle.agent.session.snapshotEvents())
-    return sessionSetupExtras(record.selection, presets, providers, efforts, sandboxModes, config)
+    return sessionSetupExtras(bridge.refreshSelection(record), presets, providers, efforts, sandboxModes, config, bridge.permissionOption(record.agent.session))
   })
 
   app.onRequest('session/fork', async ({ params }) => {
@@ -318,7 +318,7 @@ export function createV1App(
     ])
     const efforts: EffortOptionValue[] = rawEfforts.map(e => ({ value: e.id, name: e.name, ...(e.description !== undefined ? { description: e.description } : {}) }))
     const providers = await bridge.listAllModels()
-    return { sessionId: record.sessionId as AcpSessionId, ...sessionSetupExtras(record.selection, presets, providers, efforts, sandboxModes, config) }
+    return { sessionId: record.sessionId as AcpSessionId, ...sessionSetupExtras(bridge.refreshSelection(record), presets, providers, efforts, sandboxModes, config, bridge.permissionOption(record.agent.session)) }
   })
 
   app.onRequest('session/list', async () => {
@@ -352,7 +352,7 @@ export function createV1App(
     const resumedSandbox = bridge.resolveSandboxMode(handle.agent.session)
     const record = core.register(handle, { ...selection, ...(resumedSandbox !== undefined ? { sandbox: resumedSandbox } : {}) })
     // ACP 协议：session/resume MUST NOT replay 对话历史（与 session/load 相反）。
-    return sessionSetupExtras(record.selection, presets, providers, efforts, sandboxModes, config)
+    return sessionSetupExtras(bridge.refreshSelection(record), presets, providers, efforts, sandboxModes, config, bridge.permissionOption(record.agent.session))
   })
 
   app.onRequest('session/close', async ({ params }) => {
@@ -400,6 +400,8 @@ export function createV1App(
     const record = core.get(SessionId(params.sessionId))
     if (!record) throw new Error(`unknown session ${params.sessionId}`)
     // permission 预设走自己的写路径（一次写 sandbox + approval 两个旋钮）。
+    // 它与独立 sandbox 选项写同一份旋钮状态：写完后必须重新解析 selection，
+    // 否则同一响应里的 sandbox 选项回报的是写之前的值。
     if (params.configId === PERMISSION_CONFIG_ID) {
       if (typeof params.value !== 'string') throw new Error('permission preset requires a string value')
       bridge.setPermissionPreset(record.agent.session, params.value)
@@ -409,18 +411,18 @@ export function createV1App(
         bridge.resolveModelReasoning(record.selection.model.provider, record.selection.model.model),
       ])
       const effortValues: EffortOptionValue[] = effortsAfter.map(e => ({ value: e.id, name: e.name, ...(e.description !== undefined ? { description: e.description } : {}) }))
-      return { configOptions: descriptorsToV1(sessionConfigDescriptors(record.selection, presetsAfter, providersAfter, effortValues, bridge.sandboxModes(), bridge.permissionPresets(record.agent.session))) }
+      return { configOptions: descriptorsToV1(sessionConfigDescriptors(bridge.refreshSelection(record), presetsAfter, providersAfter, effortValues, bridge.sandboxModes(), bridge.permissionOption(record.agent.session))) }
     }
-    const next = applyConfigOption(record.selection, params.configId, params.value)
+    const next = applyConfigOption(bridge.refreshSelection(record), params.configId, params.value)
     if (next === null) throw new Error(`unsupported config option ${params.configId} or value ${String(params.value)}`)
     // mode 切换：经 registry.select 重新组合（写 agent-preset/selected 日志；已产出
     // 的会话会被拒绝）。selectPreset 同时把实际生效的 id 写回 record.selection。
     if (params.configId === MODE_CONFIG_ID && next.mode !== record.selection.mode) {
       await bridge.selectPreset(record, next.mode)
     }
-    // sandbox 切换：追加 sandbox/mode 事件到会话日志
-    if (params.configId === 'sandbox' && next.sandbox !== record.selection.sandbox) {
-      try { bridge.setSandboxMode(record.agent.session, next.sandbox!) } catch (error) { logger(`sandbox switch failed: ${String(error)}`) }
+    // sandbox 切换：追加 sandbox/mode 事件到会话日志。写失败必须让客户端看到错误。
+    if (params.configId === SANDBOX_CONFIG_ID && next.sandbox !== record.selection.sandbox) {
+      bridge.setSandboxMode(record.agent.session, next.sandbox!)
     }
     // model/effort 必须经 agent.model.select() 落地为持久选择：0.2 在 step
     // preparation 之后拒绝再从 agent/request 改写 reasoningEffort。
@@ -432,7 +434,7 @@ export function createV1App(
       bridge.resolveModelReasoning(next.model.provider, next.model.model),
     ])
     const efforts: EffortOptionValue[] = rawEfforts.map(e => ({ value: e.id, name: e.name, ...(e.description !== undefined ? { description: e.description } : {}) }))
-    return { configOptions: descriptorsToV1(sessionConfigDescriptors(record.selection, presets, providers, efforts, bridge.sandboxModes(), bridge.permissionPresets(record.agent.session))) }
+    return { configOptions: descriptorsToV1(sessionConfigDescriptors(bridge.refreshSelection(record), presets, providers, efforts, bridge.sandboxModes(), bridge.permissionOption(record.agent.session))) }
   })
 
   // ACP: a method the agent does not advertise must answer -32601, not a generic

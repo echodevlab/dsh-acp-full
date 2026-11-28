@@ -138,7 +138,6 @@ describe('ACP v1 协议', () => {
     const response = await conn.agent.request('providers/list', {})
     expect(response.providers).toEqual([{
       providerId: 'deepseek',
-      name: 'DeepSeek',
       supported: [],
       required: true,
     }])

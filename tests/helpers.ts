@@ -24,6 +24,11 @@ export interface FakeState {
   presetSelections: string[]
   /** 恢复时会话日志记录的 preset id。 */
   recordedPreset?: string
+  /**
+   * 会话日志里的 sandbox 旋钮（permission 预设与独立 sandbox 选项共写这一份）。
+   * undefined 表示日志里还没有覆写。
+   */
+  sandboxKnob?: string
 }
 
 export function makeState(): FakeState {
@@ -61,7 +66,7 @@ export function makeBridge(state: FakeState): DshBridge {
       live: true,
       persisted: false,
     }],
-    listProviders: () => [{ providerId: 'deepseek', name: 'DeepSeek', supported: [], required: true }],
+    listProviders: () => [{ providerId: 'deepseek', supported: [], required: true }],
     listAllModels: async () => [{ providerId: 'deepseek', providerName: 'DeepSeek', models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }] }],
     resolveModelReasoning: async () => [],
     listPresets: async () => [{ id: 'standard', name: 'Standard mode' }, { id: 'code', name: 'PTC mode' }],
@@ -70,15 +75,26 @@ export function makeBridge(state: FakeState): DshBridge {
       record.selection = { ...record.selection, mode: presetId }
       return presetId
     },
-    // 默认不组合 permissionPresets，调用方回退到独立 sandbox 选项。
+    // 默认不组合 permissionPresets：只会公布独立的 sandbox 选项。
     permissionPresets: () => undefined,
+    // 与真实 bridge 同义：exposePermissionOption 开关 + permissionPresets 组合与否。
+    // 测试用 spread 覆盖 permissionPresets 时这里必须跟着走，故委托给 this。
+    permissionOption(this: { permissionPresets?: () => unknown }) {
+      return this.permissionPresets?.() as never
+    },
+    // fake 没有 sandbox-policy 服务：会话日志里那份旋钮值就是当前选择。
+    refreshSelection: (record: { selection: Record<string, unknown> }) => {
+      const sandbox = state.sandboxKnob
+      record.selection = { ...record.selection, ...(sandbox !== undefined ? { sandbox } : {}) }
+      return record.selection
+    },
     setPermissionPreset: () => {},
     applyRuntimeMode: () => undefined,
     exposesPermissionOption: () => true,
     sandboxModes: () => ['read-only', 'workspace-write', 'danger-full-access'],
     defaultSandboxMode: () => 'read-only',
-    resolveSandboxMode: () => undefined,
-    setSandboxMode: () => {},
+    resolveSandboxMode: () => state.sandboxKnob as never,
+    setSandboxMode: (_session: unknown, mode: string) => { state.sandboxKnob = mode },
   } as unknown as DshBridge
 }
 

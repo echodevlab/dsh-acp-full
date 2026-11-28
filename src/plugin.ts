@@ -8,6 +8,7 @@ import { mergeConfig, parseCliOverrides } from './server/cli.ts'
 import { DshBridge } from './server/bridge.ts'
 import { ConnectionCore } from './server/core.ts'
 import { createRouter, stdioWireStream } from './server/stdio.ts'
+import { normalizeWireStream } from './server/wire.ts'
 import { createV1App } from './server/v1.ts'
 import { createV2App } from './server/v2.ts'
 
@@ -44,7 +45,7 @@ export function apply(ctx: Context, config: AcpFullConfig): () => void {
   const router = createRouter()
   if (effective.protocol !== 'v2') router.withV1(v1)
   if (effective.protocol !== 'v1') router.withV2(v2)
-  const stream = stdioWireStream()
+  const stream = normalizeWireStream(stdioWireStream())
   const lifecycle = router.connect(stream)
 
   if (lifecycle && typeof lifecycle === 'object' && lifecycle.closed) {

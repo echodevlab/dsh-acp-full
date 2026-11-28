@@ -15,7 +15,9 @@ export const SANDBOX_CONFIG_ID = 'sandbox'
  * permission（权限预设）config option 的固定 id。
  *
  * 对应 dsh 的 `permissionPresets`：一个预设把 sandbox 与 approval 打包成一次选择，
- * 桌面端那个「权限」下拉框就是它。有该服务时以它取代独立的 {@link SANDBOX_CONFIG_ID}。
+ * 桌面端那个「权限」下拉框就是它。它与 {@link SANDBOX_CONFIG_ID} **并存**：预设是
+ * 打包选择，sandbox 是旋钮级选择，两者写的是同一份状态（见
+ * {@link sessionConfigDescriptors}）。
  */
 export const PERMISSION_CONFIG_ID = 'permission'
 
@@ -215,13 +217,20 @@ export function permissionConfigDescriptor(
 }
 
 /**
- * 构造当前会话的 config option 描述列表（mode + model + effort + sandbox）。
+ * 构造当前会话的 config option 描述列表（mode + model + effort + sandbox + permission）。
  * mode 切换 dsh 的 agent preset（Standard / PTC / Minimal / …）。
+ *
+ * `sandbox` 与 `permission` 写的是同一份旋钮状态，因此**两者同时公布**，而不是二选一：
+ * 客户端各自有自己的一面（T3 Code 的档位选择器写 `sandbox`，ACP 面板的权限下拉框写
+ * `permission`）。只公布其中一个会让另一侧的写入落到未公布的 id 上，被客户端静默跳过
+ * ——客户端的「Full access」就永远不会生效。当前值总是重新从会话状态读出，所以两侧
+ * 显示同步；不成对的值表现为 `permission.currentValue === 'custom'`。
  * @param selection - 当前会话选择。
  * @param presets - 可用 preset 列表。
  * @param providers - provider 分组的模型列表。
  * @param efforts - 当前模型支持的思考等级。
  * @param sandboxModes - 可选的 sandbox 模式列表（空表示 sandbox 不可用）。
+ * @param permission - 权限预设（可选；有该服务时与 sandbox 并存）。
  */
 export function sessionConfigDescriptors(
   selection: SessionSelection,
@@ -232,10 +241,8 @@ export function sessionConfigDescriptors(
   permission?: { presets: readonly PermissionPresetEntry[]; current: string },
 ): ConfigOptionDescriptor[] {
   const effort = effortConfigDescriptor(efforts, selection.effort)
-  // 有 permissionPresets 时由它统一管理 sandbox + approval，不再单独列 sandbox，
-  // 否则两个控件会互相覆盖同一份状态。
+  const sandbox = sandboxConfigDescriptor(sandboxModes, selection.sandbox)
   const permissionOption = permission === undefined ? null : permissionConfigDescriptor(permission.presets, permission.current)
-  const sandbox = permissionOption !== null ? null : sandboxConfigDescriptor(sandboxModes, selection.sandbox)
   return [
     modeConfigDescriptor(presets, selection.mode),
     modelConfigDescriptor(providers, selection.model),
