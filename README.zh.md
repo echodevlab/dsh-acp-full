@@ -240,6 +240,26 @@ preset 在 agent 创建时就组合（unpublished `setup` 回调），因此：
 - 没有 preset registry 的部署（裸 `dsh-base` profile）不组合任何东西，每个会话沿用宿主组合，
   `listPresets` 此时报告空花名册。
 
+#### 组合失败的 preset 是静默消失的
+
+注册表把组合不起来的 preset 标记为 `broken`，`listPresets` 按设计把他们从 mode 花名册里滤掉，
+所以客户端只会看到一个「少了几档」的下拉框——**没有错误、没有日志**。`standard` / `ptc` 曾经一起
+消失、只剩 `minimal`，原因就是两者都重复声明了宿主已经挂过的 `@deepseek-ai/dsh-working-directory`：
+
+```
+tool-working-directory (@deepseek-ai/dsh-working-directory):
+  service "workingDirectory" has been registered at <WorkingDirectoryService>
+```
+
+`dsh-working-directory` 是**服务**而不是工具，由 `dsh-base` 在根组合里挂一次，工具插件
+（`dsh-tool-bash`、`dsh-tool-fs`、…）通过 `inject: ['workingDirectory']` 消费它。preset 再挂一遍
+等于第二次注册同一个服务，整个 preset 因此被判 broken。**服务型插件不要放进 preset**，preset 只该
+声明 agent 平面独有的行。
+
+排查这类问题最快的办法是绕开过滤，直接问注册表每个 preset 的 `broken` 原因（上面那段文本就是
+`presets.list()` 原样输出）。`tests/presets.test.ts` 对 packaged patch 做了静态审计，重复挂载
+服务型插件会在单测里直接失败，不必等到启动后才发现少了几档。
+
 ### 权限
 
 dsh 的审批问题被桥接为 `session/request_permission`（`allow-once` / `reject-once`）。取消问题、或没有活跃连接时，回落到 dsh 审批瀑布的其余环节。
