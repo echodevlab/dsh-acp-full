@@ -239,9 +239,9 @@ export class DshBridge {
   /**
    * 列出 dsh LLM provider 路由。
    *
-   * ACP 的 `ProviderInfo` 只有 providerId/supported/required/current 四个字段，没有
-   * `name`；多塞一个字段会被 SDK 的严格 schema 判为非法载荷。显示名由客户端按 id
-   * 自行渲染，因此这里不把 dsh 的显示名带进 wire。
+   * ACP 的 `ProviderInfo` 只有 providerId/supported/required/current 四个字段（SDK 1.4
+   * 起 `name` 已被移除，客户端读不到也塞不进去），显示名由客户端按 id 自行渲染；因此这里
+   * 不再把 dsh 的显示名带进 wire。
    * @returns ACP provider 条目；dsh 不暴露 wire 协议，故 supported 为空、provider 均为必需。
    */
   listProviders(): { providerId: string; supported: string[]; required: boolean }[] {

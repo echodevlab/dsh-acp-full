@@ -9,13 +9,10 @@ const CONFIG_OPTION_METHOD = 'session/set_config_option'
  * 给 `session/set_config_option` 的裸值补上 `type` 判别。
  *
  * ACP v2 draft 把取值建模为带 `type` 判别的 union（`type: 'id'` / `type: 'boolean'`），
- * 而多数客户端（含 T3 Code）沿 v1 习惯直接发 `{ sessionId, configId, value }`；SDK
- * 的严格 schema 会把这种载荷判成 Invalid params，配置切换全部失败。
- *
- * 兼容层放在 wire 上而不是替换内置 parser：SDK 可能禁止替换内置方法 parser
- * （`Cannot replace the built-in ACP v2 request parser`），wire 层在消息进入协议
- * 路由之前工作，不受该限制。v2.ts 里的同名 parser 是这条路径之外的兜底，两者
- * 都是幂等的（已有 `type` 的载荷原样通过）。
+ * 而多数客户端（含 T3 Code）沿 v1 习惯直接发 `{ sessionId, configId, value }`；SDK 1.4
+ * 的严格 schema 会把这种载荷判成 Invalid params。SDK 1.4 同时禁止替换内置方法的
+ * parser（`Cannot replace the built-in ACP v2 request parser`），所以兼容只能落在
+ * wire 层：在消息进入协议路由之前补齐判别字段。
  *
  * 只补判别、不改语义：已有 `type` 的载荷原样通过，非字符串/布尔的取值也原样交给
  * SDK 拒绝。v1 的同一方法接受该字段，因此这里不区分协议版本。

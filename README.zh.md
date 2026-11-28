@@ -81,7 +81,7 @@ pnpm install
 dsh --profile acp
 ```
 
-还要安装 preset 声明引用、而 `dsh-base` 自己并不依赖的包（均 `0.2.2-rc.5`）：
+还要安装 preset 声明引用、而 `dsh-base` 自己并不依赖的包（均 `0.2.3-alpha.2`）：
 `@deepseek-ai/dsh-agent-preset`、`@deepseek-ai/dsh-agent-preset-registry`、
 `@deepseek-ai/dsh-persona`、`@deepseek-ai/dsh-time-context`、`@deepseek-ai/dsh-tool-ask-user`、
 `@deepseek-ai/dsh-terminal`、`@deepseek-ai/dsh-terminal-bash`、`@deepseek-ai/dsh-fs-local`、
@@ -244,9 +244,21 @@ preset 在 agent 创建时就组合（unpublished `setup` 回调），因此：
 
 dsh 的审批问题被桥接为 `session/request_permission`（`allow-once` / `reject-once`）。取消问题、或没有活跃连接时，回落到 dsh 审批瀑布的其余环节。
 
+组合了 `@deepseek-ai/dsh-permission-presets` 时，本服务另公布打包选择器 `configId: "permission"`
+（切换走 `permissionPresets.set()`，一次写 `sandbox/mode` 与 `approval/policy` 两个旋钮）。
+
 ### Sandbox 模式
 
-文件沙箱模式（`read-only` / `workspace-write` / `danger-full-access`）作为 v2 会话 config option 暴露（`configId: "sandbox"`）。切换时通过 dsh 的 `sandbox-policy` 服务向会话日志追加 `sandbox/mode` 事件，覆写在 `session/load` 与 `session/resume` 时从事件日志解析恢复。未组合 `sandbox-policy` 服务时该选项整体省略。初始覆写可通过 `sandbox` 配置字段设置。
+文件沙箱模式（`read-only` / `workspace-write` / `danger-full-access`）始终作为独立会话 config option
+公布（`configId: "sandbox"`）——**即使同时公布了 `permission`**。两者写的是同一份旋钮状态，但客户端
+各驱动各的表面：T3 Code 的档位选择器写 `sandbox`，ACP 面板的权限下拉框写 `permission`。只公布其中
+一个，另一侧的写入就会落到未公布的 `configId` 上被客户端静默跳过——T3 Code 的 *Full access* 因此
+永远不生效。每个响应都从会话日志重读旋钮值，两侧因此始终一致；不成对的组合回报为 `custom`。
+
+切换时通过 dsh 的 `sandbox-policy` 服务向会话日志追加 `sandbox/mode` 事件，覆写在
+`session/load` 与 `session/resume` 时从事件日志解析恢复。写入失败会作为请求错误回报给客户端，而不是
+记日志了事——静默丢弃会让面板显示会话并未真正运行的档位。未组合 `sandbox-policy` 服务时该选项整体
+省略。初始覆写可通过 `sandbox` 配置字段设置。
 
 ## 数据流
 

@@ -4,7 +4,7 @@ Full-featured [Agent Client Protocol](https://agentclientprotocol.com) server pl
 
 This package is an out-of-tree companion to dsh (modeled after `dsh-TUI`): it mounts as an ordinary cordis plugin on top of a dsh profile and reuses dsh's agent, session, and attachment services without modifying dsh core.
 
-Targets **dsh 0.2.2-rc.5**: it uses the preset registry (`@deepseek-ai/dsh-agent-preset-registry`) that replaced `@deepseek-ai/dsh-agent-presets` in dsh 0.2, the `assistant/message` stream record that replaced `assistant/chunk` events, and the 0.2 `Session.snapshotEvents()` read path. All `@deepseek-ai/dsh-*` dependencies are pinned to the exact runtime version.
+Targets **dsh 0.2.3-alpha.2**: it uses the preset registry (`@deepseek-ai/dsh-agent-preset-registry`) that replaced `@deepseek-ai/dsh-agent-presets` in dsh 0.2, the `assistant/message` stream record that replaced `assistant/chunk` events, and the 0.2 `Session.snapshotEvents()` read path. All `@deepseek-ai/dsh-*` dependencies are pinned to the exact runtime version.
 
 ## Install
 
@@ -49,13 +49,13 @@ cd ~/.dsh/profiles/acp
   "name": "dsh-profile-acp",
   "private": true,
   "dependencies": {
-    "@deepseek-ai/dsh-base": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-error": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-subprocess": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-timeout": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-win32-process": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-permission-presets": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-experimental-auto-review": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-base": "0.2.3-alpha.2",
+    "@deepseek-ai/dsh-error": "0.2.3-alpha.2",
+    "@deepseek-ai/dsh-subprocess": "0.2.3-alpha.2",
+    "@deepseek-ai/dsh-timeout": "0.2.3-alpha.2",
+    "@deepseek-ai/dsh-win32-process": "0.2.3-alpha.2",
+    "@deepseek-ai/dsh-permission-presets": "0.2.3-alpha.2",
+    "@deepseek-ai/dsh-experimental-auto-review": "0.2.3-alpha.2",
     "@echodevlab/dsh-acp-full": "github:echodevlab/dsh-acp-full#package"
   },
   "dsh": {
@@ -76,7 +76,7 @@ Install the packages the preset declarations name that `dsh-base` does not alrea
 `@deepseek-ai/dsh-terminal`, `@deepseek-ai/dsh-terminal-bash`, `@deepseek-ai/dsh-fs-local`,
 `@deepseek-ai/dsh-tool-bash-persistent`, `@deepseek-ai/dsh-tool-pwsh-persistent`,
 `@deepseek-ai/dsh-tool-str-replace-editor`, and `@deepseek-ai/dsh-tool-present` — all at
-`0.2.2-rc.5`. A preset whose rows cannot resolve
+`0.2.3-alpha.2`. A preset whose rows cannot resolve
 fails its mount audit by name at startup rather than at the first prompt, so the roster tells you
 immediately which one is incomplete.
 
@@ -182,13 +182,13 @@ cd ~/.dsh/profiles/acpdev
   "name": "dsh-profile-acpdev",
   "private": true,
   "dependencies": {
-    "@deepseek-ai/dsh-base": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-error": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-subprocess": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-timeout": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-win32-process": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-permission-presets": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-experimental-auto-review": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-base": "0.2.3-alpha.2",
+    "@deepseek-ai/dsh-error": "0.2.3-alpha.2",
+    "@deepseek-ai/dsh-subprocess": "0.2.3-alpha.2",
+    "@deepseek-ai/dsh-timeout": "0.2.3-alpha.2",
+    "@deepseek-ai/dsh-win32-process": "0.2.3-alpha.2",
+    "@deepseek-ai/dsh-permission-presets": "0.2.3-alpha.2",
+    "@deepseek-ai/dsh-experimental-auto-review": "0.2.3-alpha.2",
     "dsh-acp-full": "link:/path/to/dsh-acp-full"
   },
   "dsh": {
@@ -285,8 +285,11 @@ Three details of that traffic are handled specifically for T3 Code:
 
 1. **`session/set_config_option` without `type`.** ACP v2 models the value as a discriminated union
    (`type: "id"` / `type: "boolean"`), but T3 Code sends `{ sessionId, configId, value }`. The server
-   normalizes a bare string to `type: "id"` and a bare boolean to `type: "boolean"` before schema
-   validation, so both the strict and lax shapes work.
+   normalizes a bare string to `type: "id"` and a bare boolean to `type: "boolean"` **on the wire**,
+   before the message reaches protocol routing: SDK 1.4 parses built-in methods with generated
+   schemas and refuses a replacement parser (`Cannot replace the built-in ACP v2 request parser`),
+   so the compatibility layer sits in a `TransformStream` in front of the router rather than in the
+   request handler. Both the strict and lax shapes work.
 2. **`session/request_permission` per protocol generation.** v1 takes a top-level `toolCall`; v2
    takes `title` plus `subject: { type: "tool_call", toolCall }`. Emitting the v1 shape to a v2 client
    is rejected as *Invalid params*, which silently fails every approval.
@@ -442,26 +445,32 @@ Switching it calls `permissionPresets.set(session, name)`, which writes a `permi
 and then each changed knob through its own setter (`sandbox/mode`, `approval/policy`). Both knobs
 therefore survive `session/load` and `session/resume` by event-log replay.
 
-Two consequences worth knowing:
+Both the preset selector and the standalone `sandbox` option write the same knobs, and **both are
+published at the same time**:
 
-- **The standalone `sandbox` option disappears.** When permission presets are available they own the
-  sandbox knob, so exposing both would let two controls overwrite each other. Without the service the
-  server falls back to the isolated `configId: "sandbox"` option described below.
+- **`sandbox` stays visible even with presets.** Clients each drive their own surface: T3 Code's
+  tier selector writes `sandbox`, while a permissions dropdown writes `permission`. Publishing only
+  one of them makes the other's writes land on an unadvertised `configId`, which clients skip
+  silently — T3 Code's *Full access* would never take effect. The current value of both options is
+  re-read from the session log on every response, so the two surfaces always agree.
 - **`currentValue` may be `custom`.** If the session's knob pair matches no declared preset (for
   example after an explicit `sandbox` config override), the effective value is the reserved `custom`,
   which is reported as the current value but cannot be selected.
+- **A sandbox write failure is reported.** `setSandboxMode` errors propagate to the client as a
+  request error rather than being logged and swallowed, because a silently dropped write leaves the
+  panel showing a tier the session is not actually running on.
 
 `auto` — *Auto review* — only appears when the deployment mounts
 `@deepseek-ai/dsh-experimental-auto-review`. It is not a fixed knob pair: before each tool call the
 current agent's own model assesses the pending action, executing it with full access when allowed and
 asking the user otherwise. It is experimental, ships switched off, and spends additional tokens.
 
-### Sandbox mode (fallback)
+### Sandbox mode
 
-Without the permission-preset service, the file-effect sandbox mode (`read-only` /
-`workspace-write` / `danger-full-access`) is exposed as its own v2 session config option
-(`configId: "sandbox"`). Switching it appends a `sandbox/mode` event to the session log through
-dsh's `sandbox-policy` service, so the override is restored from the event log on `session/load` and
+The file-effect sandbox mode (`read-only` / `workspace-write` / `danger-full-access`) is exposed as
+its own session config option (`configId: "sandbox"`), with or without the permission-preset
+service. Switching it appends a `sandbox/mode` event to the session log through dsh's
+`sandbox-policy` service, so the override is restored from the event log on `session/load` and
 `session/resume`. When the `sandbox-policy` service is not composed, the option is omitted entirely.
 An initial override can be set via the `sandbox` config field.
 
@@ -503,8 +512,8 @@ compose `@deepseek-ai/dsh-base` **before** this package; a profile that only com
 `@deepseek-ai/dsh-acp-app` will hang on `agents`, `llm`, `sessions`, `sessionPersistence`.
 
 **`Failed plugins: acp-full … does not provide an export named …`.** The global `dsh` installation
-has mixed versions on disk — dsh 0.2.2-rc.5 publishes `@deepseek-ai/dsh-*` packages in lockstep, and
-an older sibling (for example `dsh-sandbox@0.1.5-rc.2` beside `dsh-sandbox-policy@0.2.2-rc.5`)
+has mixed versions on disk — dsh 0.2.3-alpha.2 publishes `@deepseek-ai/dsh-*` packages in lockstep, and
+an older sibling (for example `dsh-sandbox@0.1.5-rc.2` beside `dsh-sandbox-policy@0.2.3-alpha.2`)
 breaks the import graph for *every* plugin, this one included. Audit and realign:
 
 ```sh
@@ -515,7 +524,7 @@ for p in node_modules/@deepseek-ai/dsh-*; do
 done | sort -k2 | uniq -f1 -D     # prints only the packages whose versions disagree
 ```
 
-Reinstall the outliers with `bun add @deepseek-ai/<name>@0.2.2-rc.5`. Note that `npm install -g`
+Reinstall the outliers with `bun add @deepseek-ai/<name>@0.2.3-alpha.2`. Note that `npm install -g`
 writes to a different prefix (`%APPDATA%/npm/node_modules`) than the bun-managed tree the `dsh`
 binary loads from, so `npm i -g` alone may not fix a bun-installed dsh.
 

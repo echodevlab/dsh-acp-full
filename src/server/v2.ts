@@ -2,7 +2,7 @@
 
 import { isAbsolute } from 'node:path'
 import { PROTOCOL_VERSION, RequestError, agent } from '@agentclientprotocol/sdk/experimental/v2'
-import type { ContentBlock as AcpContentBlock, SessionUpdate, SetSessionConfigOptionRequest } from '@agentclientprotocol/sdk/experimental/v2'
+import type { ContentBlock as AcpContentBlock, SessionUpdate } from '@agentclientprotocol/sdk/experimental/v2'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionId as SessionIdType } from '@deepseek-ai/dsh-session'
@@ -50,24 +50,6 @@ function isClientRuntimeMode(value: unknown): value is ClientRuntimeMode {
 /** 本包版本，作为 ACP `initialize` 的实现版本上报（须与 package.json 一致）。 */
 const PACKAGE_VERSION = '0.2.1'
 
-/**
- * `session/set_config_option` 的解析器：兼容省略 `type` 判别的客户端。
- *
- * ACP v2 draft 把取值建模为带 `type` 判别的 union（`type: 'id'` / `type: 'boolean'`），
- * 而多数客户端（含 T3 Code）沿 v1 习惯直接发 `{ sessionId, configId, value }`。
- * SDK 1.3 的严格 schema 会把这种载荷判成 Invalid params，配置切换全部失败。
- * 这里把裸字符串补成 `type: 'id'`、裸布尔补成 `type: 'boolean'`，其余交给 SDK 校验。
- * @param raw - 原始 JSON-RPC params。
- * @returns 补齐判别后的请求参数。
- */
-function parseSetConfigOptionRequest(raw: unknown): SetSessionConfigOptionRequest {
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return raw as SetSessionConfigOptionRequest
-  const params = raw as Record<string, unknown>
-  if (params.type !== undefined) return raw as SetSessionConfigOptionRequest
-  if (typeof params.value === 'string') return { ...params, type: 'id' } as SetSessionConfigOptionRequest
-  if (typeof params.value === 'boolean') return { ...params, type: 'boolean' } as SetSessionConfigOptionRequest
-  return raw as SetSessionConfigOptionRequest
-}
 
 /**
  * 从 bridge 和插件配置解析初始会话选择（mode=preset + model + effort + sandbox）。
@@ -414,7 +396,7 @@ export function createV2App(
     await core.closeSession(SessionId(params.sessionId))
   })
 
-  app.onRequest('session/set_config_option', parseSetConfigOptionRequest, async ({ params }) => {
+  app.onRequest('session/set_config_option', async ({ params }) => {
     const record = core.get(SessionId(params.sessionId))
     if (!record) throw new Error(`unknown session ${params.sessionId}`)
     // permission 预设走自己的写路径（一次写 sandbox + approval 两个旋钮），
