@@ -426,6 +426,29 @@ Preset selection is composed at agent creation (an unpublished `setup` callback)
 - A deployment with no preset registry (a bare `dsh-base` profile) composes nothing and every
   session inherits the host composition; `listPresets` then reports an empty roster.
 
+#### A preset that fails to compose disappears silently
+
+The registry marks a preset it cannot compose as `broken`, and `listPresets` filters those out of
+the mode roster by design — so the client shows a dropdown that is merely *short a few entries*,
+with no error and no log. That is why `standard` and `ptc` once vanished together, leaving only
+`minimal`: both re-declared `@deepseek-ai/dsh-working-directory`, which the host already mounts.
+
+```
+tool-working-directory (@deepseek-ai/dsh-working-directory):
+  service "workingDirectory" has been registered at <WorkingDirectoryService>
+```
+
+`dsh-working-directory` is a **service**, not a tool. `dsh-base` mounts it once in the root
+composition and the tool plugins (`dsh-tool-bash`, `dsh-tool-fs`, …) consume it through
+`inject: ['workingDirectory']`. Mounting it again inside a preset registers the same service a
+second time, and the whole preset is judged broken. **Keep service plugins out of presets**; a
+preset only carries rows that belong to the agent plane alone.
+
+The fastest way to diagnose this is to bypass the filter and ask the registry for each preset's
+`broken` reason — the JSON quoted above is the registry's own `presets.list()` output.
+`tests/presets.test.ts` statically audits the packaged patches, so a duplicated service mount
+fails a unit test instead of quietly costing you a mode.
+
 ### Permissions
 
 dsh approval questions are bridged to the client as `session/request_permission` (`allow-once` / `reject-once`). Cancelling the question, or having no live connection, falls back to the rest of dsh's approval waterfall.
