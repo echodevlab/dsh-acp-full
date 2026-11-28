@@ -4,6 +4,8 @@ Full-featured [Agent Client Protocol](https://agentclientprotocol.com) server pl
 
 This package is an out-of-tree companion to dsh (modeled after `dsh-TUI`): it mounts as an ordinary cordis plugin on top of a dsh profile and reuses dsh's agent, session, and attachment services without modifying dsh core.
 
+Targets **dsh 0.2.2-rc.5**: it uses the preset registry (`@deepseek-ai/dsh-agent-preset-registry`) that replaced `@deepseek-ai/dsh-agent-presets` in dsh 0.2, the `assistant/message` stream record that replaced `assistant/chunk` events, and the 0.2 `Session.snapshotEvents()` read path. All `@deepseek-ai/dsh-*` dependencies are pinned to the exact runtime version.
+
 ## Install
 
 ```sh
@@ -46,6 +48,8 @@ cd ~/.dsh/profiles/acp
   "name": "dsh-profile-acp",
   "private": true,
   "dependencies": {
+    "@deepseek-ai/dsh-base": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-agent-preset-registry": "0.2.2-rc.5",
     "@echodevlab/dsh-acp-full": "github:echodevlab/dsh-acp-full#package"
   },
   "dsh": {
@@ -58,6 +62,9 @@ cd ~/.dsh/profiles/acp
   }
 }
 ```
+
+The preset registry is listed explicitly because a headless profile composes no GUI, and the
+registry is what backs the server's `mode` config option.
 
 `cordis.yml` and `cordis.patch.yml` (both empty arrays):
 
@@ -97,6 +104,8 @@ cd ~/.dsh/profiles/acpdev
   "name": "dsh-profile-acpdev",
   "private": true,
   "dependencies": {
+    "@deepseek-ai/dsh-base": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-agent-preset-registry": "0.2.2-rc.5",
     "dsh-acp-full": "link:/path/to/dsh-acp-full"
   },
   "dsh": {
@@ -127,6 +136,76 @@ dsh --profile acpdev
 | Updates | Requires a new tagged release | Instant — reuses your working tree |
 | Use case | Production, reproducible runs | Development, debugging, testing |
 
+## Using with T3 Code
+
+T3 Code drives ACP agents through a **local provider** (`settings.source: "local"`). Two of its
+launch rules matter on Windows:
+
+- **No batch wrappers.** Local ACP commands are spawned with `shell: false` and T3 Code rejects
+  `.cmd`/`.bat` paths outright ("Local ACP commands launch without a shell"). Point it at
+  `node.exe` and pass the dsh entry script as an argument instead of using `dsh.exe`.
+- **The command must be resolvable on `PATH`**, and `commandArgs` (not `agentArgs`) carries the
+  extra arguments.
+
+A working provider instance in T3 Code settings:
+
+```jsonc
+{
+  "providerInstances": {
+    "acpRegistry": {
+      "driver": "acpRegistry",
+      "enabled": true,
+      "config": {
+        "source": "local",
+        // Resolve node from PATH; use the absolute path to the dsh bin script.
+        "commandPath": "node",
+        "commandArgs": [
+          "C:/Users/<you>/.bun/install/global/node_modules/@deepseek-ai/dsh/lib/bin.js",
+          "--profile", "acp"
+        ]
+      }
+    }
+  }
+}
+```
+
+Verify the command works before configuring T3 Code:
+
+```sh
+printf '%s
+' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"probe","version":"1"},"capabilities":{}}}'   | node <dsh>/lib/bin.js --profile acp | head -1
+```
+
+That must print an `initialize` result. If it prints a `required plugin did not activate`
+diagnostic instead, that is a profile/dependency problem, not an ACP one — see
+*Troubleshooting* below.
+
+### What T3 Code exercises
+
+T3 Code negotiates **ACP v2** and then:
+
+| T3 Code action | ACP request the server handles |
+| --- | --- |
+| Probe a provider | `initialize` with v2 fields plus legacy `clientCapabilities`/`clientInfo` |
+| New thread | `session/new` |
+| New thread that reopens an old one | `session/resume` with `replayFrom: { type: "start" }` |
+| Model / sandbox / mode pickers | `session/set_config_option` — values sent **without** the v2 `type` discriminator |
+| Send a prompt | `session/prompt` |
+| Approval prompt | server → client `session/request_permission` with `title` + `subject.toolCall` |
+
+Three details of that traffic are handled specifically for T3 Code:
+
+1. **`session/set_config_option` without `type`.** ACP v2 models the value as a discriminated union
+   (`type: "id"` / `type: "boolean"`), but T3 Code sends `{ sessionId, configId, value }`. The server
+   normalizes a bare string to `type: "id"` and a bare boolean to `type: "boolean"` before schema
+   validation, so both the strict and lax shapes work.
+2. **`session/request_permission` per protocol generation.** v1 takes a top-level `toolCall`; v2
+   takes `title` plus `subject: { type: "tool_call", toolCall }`. Emitting the v1 shape to a v2 client
+   is rejected as *Invalid params*, which silently fails every approval.
+3. **`session/resume` with `replayFrom`.** Omitted means resume without replay; `{ "type": "start" }`
+   replays the full conversation before responding. Unknown cursors are rejected rather than guessed,
+   and `session/load` semantics reach v2 clients through this field.
+
 ## Protocol surface
 
 The connection router reads the client's `initialize` request and dispatches to the v1 or v2 handler for that connection. Both handlers share one connection core over dsh's durable session event feed.
@@ -139,7 +218,8 @@ The connection router reads the client's `initialize` request and dispatches to 
 | session/load | yes (resume session and replay history) | — (not in v2 draft) |
 | session/set_mode | yes (`default` / `plan`) | — (not in v2 draft) |
 | session/delete | no (dsh logs are append-only) | no |
-| session/set_config_option | no | yes (mode/model/effort/sandbox) |
+| session/set_config_option | yes for the `devin` client adapter | yes (mode/model/effort/permission) |
+| permission presets (sandbox + approval), incl. Auto review | via `configId: "permission"` | yes |
 | providers/list | yes (dsh LLM routes) | yes |
 | providers/set, providers/disable | no (deployment-owned) | no |
 | auth / logout | no | no |
@@ -160,8 +240,9 @@ The connection router reads the client's `initialize` request and dispatches to 
 | dsh durable event | v1 update | v2 update |
 | --- | --- | --- |
 | `user/message` | `user_message_chunk` (suppressed for the current prompt) | `user_message_chunk` (suppressed for the current prompt) |
-| `assistant/chunk` text delta | `agent_message_chunk` | `agent_message_chunk` |
-| `assistant/chunk` reasoning delta | `agent_thought_chunk` | `agent_thought_chunk` |
+| `assistant/message` text chunks | `agent_message_chunk` | `agent_message_chunk` |
+| `assistant/message` reasoning chunks | `agent_thought_chunk` | `agent_thought_chunk` |
+| `assistant/attempt` | — (no surface content) | — |
 | `tool/call` | `tool_call` | `tool_call_update` |
 | `tool/result` | `tool_call_update` (+ `rawOutput`) | `tool_call_content_chunk` + `tool_call_update` |
 | `todo/write` | `plan` / `plan_removed` | `plan_update` / `plan_removed` |
@@ -170,7 +251,7 @@ The connection router reads the client's `initialize` request and dispatches to 
 | `request/header` | `available_commands_update` | `available_commands_update` |
 | `agent/status`, `turn/end` | — | `state_update` (incl. idle `stopReason`) |
 
-Assistant chunk correlation uses the synthetic message id `assistant-<turn>-<step>` (dsh stream chunks carry no message identity).
+Assistant chunk correlation uses the synthetic message id `assistant-<turn>-<step>` (dsh stream chunks carry no message identity). Since dsh 0.2 persists one compact `stream` record per step rather than emitting incremental events, a step's chunks are expanded from `assistant/message.stream` with `expandAssistantStream` and arrive together when the step settles.
 
 The `user/message` event for the prompt currently being driven is suppressed: the client already displayed the user's input when it sent `session/prompt`, so echoing it back would duplicate the message. Historical `user/message` events (replayed on `session/load`) are still streamed.
 
@@ -180,9 +261,43 @@ v1 `session/prompt` responses carry `stopReason` and per-turn `usage` (`totalTok
 
 dsh approval questions are bridged to the client as `session/request_permission` (`allow-once` / `reject-once`). Cancelling the question, or having no live connection, falls back to the rest of dsh's approval waterfall.
 
-### Sandbox mode
+### Permission presets and Auto review
 
-The file-effect sandbox mode (`read-only` / `workspace-write` / `danger-full-access`) is exposed as a v2 session config option (`configId: "sandbox"`). Switching it appends a `sandbox/mode` event to the session log through dsh's `sandbox-policy` service, so the override is restored from the event log on `session/load` and `session/resume`. When the `sandbox-policy` service is not composed, the option is omitted entirely. An initial override can be set via the `sandbox` config field.
+dsh 0.2 bundles the file-effect sandbox with the approval policy into named **permission presets**
+(`@deepseek-ai/dsh-permission-presets`) — the selector the desktop app shows as *Permissions*.
+When `ctx.permissionPresets` is composed, this server exposes that selector directly:
+
+```
+configId: "permission"
+values:   read-only | workspace-write | danger-full-access | auto   (whatever the deployment declares)
+```
+
+Switching it calls `permissionPresets.set(session, name)`, which writes a `permission/preset` event
+and then each changed knob through its own setter (`sandbox/mode`, `approval/policy`). Both knobs
+therefore survive `session/load` and `session/resume` by event-log replay.
+
+Two consequences worth knowing:
+
+- **The standalone `sandbox` option disappears.** When permission presets are available they own the
+  sandbox knob, so exposing both would let two controls overwrite each other. Without the service the
+  server falls back to the isolated `configId: "sandbox"` option described below.
+- **`currentValue` may be `custom`.** If the session's knob pair matches no declared preset (for
+  example after an explicit `sandbox` config override), the effective value is the reserved `custom`,
+  which is reported as the current value but cannot be selected.
+
+`auto` — *Auto review* — only appears when the deployment mounts
+`@deepseek-ai/dsh-experimental-auto-review`. It is not a fixed knob pair: before each tool call the
+current agent's own model assesses the pending action, executing it with full access when allowed and
+asking the user otherwise. It is experimental, ships switched off, and spends additional tokens.
+
+### Sandbox mode (fallback)
+
+Without the permission-preset service, the file-effect sandbox mode (`read-only` /
+`workspace-write` / `danger-full-access`) is exposed as its own v2 session config option
+(`configId: "sandbox"`). Switching it appends a `sandbox/mode` event to the session log through
+dsh's `sandbox-policy` service, so the override is restored from the event log on `session/load` and
+`session/resume`. When the `sandbox-policy` service is not composed, the option is omitted entirely.
+An initial override can be set via the `sandbox` config field.
 
 ## Data flow
 
@@ -213,6 +328,36 @@ export interface AcpFullConfig {
 }
 ```
 
+## Troubleshooting
+
+**`dsh: startup failed: … required plugin did not activate`.** The composition, not this package, is
+incomplete. Check the diagnostic log path printed by the launcher: rows listed as *waiting for
+services* mean a provider plugin is missing from the bundle stack. In particular a profile must
+compose `@deepseek-ai/dsh-base` **before** this package; a profile that only composed
+`@deepseek-ai/dsh-acp-app` will hang on `agents`, `llm`, `sessions`, `sessionPersistence`.
+
+**`Failed plugins: acp-full … does not provide an export named …`.** The global `dsh` installation
+has mixed versions on disk — dsh 0.2.2-rc.5 publishes `@deepseek-ai/dsh-*` packages in lockstep, and
+an older sibling (for example `dsh-sandbox@0.1.5-rc.2` beside `dsh-sandbox-policy@0.2.2-rc.5`)
+breaks the import graph for *every* plugin, this one included. Audit and realign:
+
+```sh
+cd "$(dirname "$(which dsh)")/../install/global"   # the tree the dsh binary actually runs from
+for p in node_modules/@deepseek-ai/dsh-*; do
+  printf '%-42s %s
+' "$(basename "$p")" "$(node -p "require('./$p/package.json').version")"
+done | sort -k2 | uniq -f1 -D     # prints only the packages whose versions disagree
+```
+
+Reinstall the outliers with `bun add @deepseek-ai/<name>@0.2.2-rc.5`. Note that `npm install -g`
+writes to a different prefix (`%APPDATA%/npm/node_modules`) than the bun-managed tree the `dsh`
+binary loads from, so `npm i -g` alone may not fix a bun-installed dsh.
+
+**`has no provider/model`.** A session was created with an empty model selection because the first
+listed provider advertises no model catalog (API-key routes often do not). The server now skips
+providers with an empty catalog; if a deployment exposes no catalogs at all, set `provider` and
+`model` in the plugin config.
+
 ## Development
 
 ```sh
@@ -227,6 +372,7 @@ bun run build       # lib/ (bun) + lib/types (tsc)
 
 - **Session deletion is unsupported.** dsh persisted logs are append-only; `session/delete` is rejected and not advertised in capabilities.
 - **v2 has no mode notification surface.** `plan/mode` changes reach v1 clients as `current_mode_update`; v2 clients observe plan state through `plan_update` only. `session/set_mode` maintains the ACP-facing mode and does not force dsh's plan mode (the model toggles that through its own tools).
+- **Streamed deltas are replayed from the settlement event.** dsh 0.2 persists one compact model stream per step instead of emitting `assistant/chunk` events, so chunks reach the client when the step settles. `session/load` replay is unaffected.
 - **No `usage_update` notification.** dsh reports per-step token accounting but no context-window size; v1 prompt responses carry usage instead.
 - **`terminal_update` (v2) has no dsh source.** dsh terminal output arrives through tool results.
 - **`supported` in `providers/list` is empty.** dsh provider routes do not expose ACP wire-protocol names; providers are reported as required.

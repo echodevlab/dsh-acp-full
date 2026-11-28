@@ -18,17 +18,19 @@ export interface FakeState {
   replays: number
   /** 持久化模型选择（模拟 request/header 事件日志重建结果）。 */
   persistedModel?: { model: { provider: string; model: string }; effort?: string }
+  /** 权限预设切换记录（验证走 permissionPresets 而非 applyConfigOption）。 */
+  permissionSwitches: { preset: string; session?: unknown }[]
 }
 
 export function makeState(): FakeState {
-  return { cancelled: [], resumed: [], closed: [], prompts: 0, replays: 0 }
+  return { cancelled: [], resumed: [], closed: [], prompts: 0, replays: 0, permissionSwitches: [] }
 }
 
 /** 最小 agent 句柄。 */
 export function makeHandle(sessionId: string): AgentHandle {
   return {
     agent: {
-      session: { id: SessionId(sessionId), events: [] },
+      session: { id: SessionId(sessionId), snapshotEvents: () => [] },
       followup() {},
       cancel() {},
       whenIdle: async () => {},
@@ -58,6 +60,11 @@ export function makeBridge(state: FakeState): DshBridge {
     resolveModelReasoning: async () => [],
     listPresets: async () => [{ id: 'standard', name: 'Standard mode' }, { id: 'code', name: 'PTC mode' }],
     recomposePreset: async () => {},
+    // 默认不组合 permissionPresets，调用方回退到独立 sandbox 选项。
+    permissionPresets: () => undefined,
+    setPermissionPreset: () => {},
+    applyRuntimeMode: () => undefined,
+    exposesPermissionOption: () => true,
     sandboxModes: () => ['read-only', 'workspace-write', 'danger-full-access'],
     defaultSandboxMode: () => 'read-only',
     resolveSandboxMode: () => undefined,
@@ -70,6 +77,11 @@ export function makeCore(state: FakeState): ConnectionCore {
   const fake = {
     sessions: new Map<SessionIdType, unknown>(),
     activate() {},
+    setProtocolGeneration() {},
+    syncAgentModel() {},
+    updateSelection(record: { selection: unknown }, next: unknown) {
+      record.selection = next
+    },
     register(handle: AgentHandle, selection: unknown) {
       const record = {
         sessionId: handle.agent.session.id,

@@ -7,13 +7,14 @@ import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionId as SessionIdType } from '@deepseek-ai/dsh-session'
 import type { SandboxMode } from '@deepseek-ai/dsh-sandbox'
-import type { AcpFullConfig } from '../types.ts'
+import type { Session } from '@deepseek-ai/dsh-session'
+import type { AcpFullConfig, ClientRuntimeMode } from '../types.ts'
 import { DshBridge } from './bridge.ts'
 import { acpPromptToUserMessage, resolveNeutralContent } from './content.ts'
 import {
   applyConfigOption, descriptorsToV1,
-  sessionConfigDescriptors,
-  type EffortOptionValue, type ModelSelection, type PresetEntry, type ProviderModels, type SessionSelection,
+  sessionConfigDescriptors, PERMISSION_CONFIG_ID,
+  type EffortOptionValue, type ModelSelection, type PermissionPresetEntry, type PresetEntry, type ProviderModels, type SessionSelection,
 } from './config-options.ts'
 import { type AcpClientCall, ConnectionCore } from './core.ts'
 import { clipText, neutralToText, type NeutralUpdate } from './mapping.ts'
@@ -30,6 +31,18 @@ function modesFromPresets(presets: readonly PresetEntry[], currentMode: string):
 const TODO_PLAN_ID = 'dsh-todo'
 
 /**
+ * runtime mode 字面量校验。
+ *
+ * 客户端可能把审批档位经 `session/set_mode` 上报；先按档位识别，避免被当成
+ * agent preset id 去 recompose。
+ * @param value - 待校验值。
+ * @returns 是否是已知的 runtime mode。
+ */
+function isClientRuntimeMode(value: unknown): value is ClientRuntimeMode {
+  return value === 'approval-required' || value === 'auto-accept-edits' || value === 'auto' || value === 'full-access'
+}
+
+/**
  * 从 bridge 和插件配置解析初始会话选择（mode/model/effort/sandbox）。
  * 持久化恢复时传入 `persisted`：从 `request/header` 事件日志重建的模型与思考等级
  * 优先于配置覆写与默认值，使 session/load 与 session/resume 继承上次的模型选择。
@@ -42,11 +55,15 @@ async function resolveInitialSelection(
   bridge: DshBridge,
   config: AcpFullConfig,
   persisted?: { model: ModelSelection; effort?: string },
-): Promise<{ selection: SessionSelection; presets: PresetEntry[]; providers: ProviderModels[]; efforts: EffortOptionValue[]; sandboxModes: readonly SandboxMode[] }> {
+  session?: Session,
+): Promise<{ selection: SessionSelection; presets: PresetEntry[]; providers: ProviderModels[]; efforts: EffortOptionValue[]; sandboxModes: readonly SandboxMode[]; permission?: { presets: readonly PermissionPresetEntry[]; current: string } }> {
   const [presets, providers] = await Promise.all([bridge.listPresets(), bridge.listAllModels()])
-  // 模型优先级：持久化恢复 > 配置覆写 > 第一个 provider 的第一个模型。
-  const provider = persisted?.model.provider ?? config.provider ?? providers[0]?.providerId ?? ''
-  const model = persisted?.model.model ?? config.model ?? providers[0]?.models[0]?.id ?? ''
+  // 模型优先级：持久化恢复 > 配置覆写 > 第一个有模型的 provider 的第一个模型。
+  // 不能直接取 `providers[0]`：有的路由（如 api-key 型）不提供模型目录，
+  // 会解析出空模型 id，首个 prompt 就会因 "has no provider/model" 失败。
+  const fallback = providers.find(entry => entry.models.length > 0)
+  const provider = persisted?.model.provider ?? config.provider ?? fallback?.providerId ?? ''
+  const model = persisted?.model.model ?? config.model ?? fallback?.models[0]?.id ?? ''
   // 初始 mode：第一个 preset id，或 'standard' 兜底（mode 不持久化，preset 由部署决定）。
   const mode = presets[0]?.id ?? 'standard'
   // 初始 sandbox：配置覆写优先，否则部署默认；无 sandbox 服务时 undefined。
@@ -60,7 +77,9 @@ async function resolveInitialSelection(
   }
   const rawEfforts = await bridge.resolveModelReasoning(provider, model)
   const efforts: EffortOptionValue[] = rawEfforts.map(e => ({ value: e.id, name: e.name, ...(e.description !== undefined ? { description: e.description } : {}) }))
-  return { selection, presets, providers, efforts, sandboxModes }
+  // 有 permissionPresets 时由它决定 sandbox/approval，选项面以预设为准。
+  const permission = session === undefined ? undefined : bridge.permissionPresets(session)
+  return { selection, presets, providers, efforts, sandboxModes, ...(permission !== undefined ? { permission } : {}) }
 }
 
 /**
@@ -80,9 +99,10 @@ function sessionSetupExtras(
   efforts: readonly EffortOptionValue[],
   sandboxModes: readonly SandboxMode[],
   config: AcpFullConfig,
+  permission?: { presets: readonly PermissionPresetEntry[]; current: string },
 ): { modes: ReturnType<typeof modesFromPresets> } | { configOptions: ReturnType<typeof descriptorsToV1> } {
   if (config.client === 'devin') {
-    return { configOptions: descriptorsToV1(sessionConfigDescriptors(selection, presets, providers, efforts, sandboxModes)) }
+    return { configOptions: descriptorsToV1(sessionConfigDescriptors(selection, presets, providers, efforts, sandboxModes, permission)) }
   }
   return { modes: modesFromPresets(presets, selection.mode) }
 }
@@ -197,6 +217,7 @@ export function createV1App(
   const app = agent()
 
   app.onRequest('initialize', ({ client }) => {
+    core.setProtocolGeneration(1)
     core.activate(client, (sessionId, updates) => emitV1(client, sessionId, updates, attachments))
     return { protocolVersion: PROTOCOL_VERSION, agentCapabilities: AGENT_CAPABILITIES }
   })
@@ -230,7 +251,7 @@ export function createV1App(
     const resumedSandbox = bridge.resolveSandboxMode(handle.agent.session)
     const record = core.register(handle, { ...selection, ...(resumedSandbox !== undefined ? { sandbox: resumedSandbox } : {}) })
     // ACP 协议：session/load MUST replay 整个对话历史（session/update 通知）。
-    await core.replay(record, handle.agent.session.events)
+    await core.replay(record, handle.agent.session.snapshotEvents())
     return sessionSetupExtras(record.selection, presets, providers, efforts, sandboxModes, config)
   })
 
@@ -310,6 +331,11 @@ export function createV1App(
   app.onRequest('session/set_mode', async ({ params, client }) => {
     const record = core.get(SessionId(params.sessionId))
     if (!record) throw new Error(`unknown session ${params.sessionId}`)
+    // 客户端若把 runtime mode 走 set_mode 上报，先翻译成权限预设（不影响 agent preset）。
+    if (isClientRuntimeMode(params.modeId)) {
+      bridge.applyRuntimeMode(record.agent.session, params.modeId)
+      return {}
+    }
     // mode 现在是 agent preset id；切换时 recompose。
     if (params.modeId !== record.selection.mode) {
       await bridge.recomposePreset(record.agent.ctx, params.modeId)
@@ -328,6 +354,18 @@ export function createV1App(
     }
     const record = core.get(SessionId(params.sessionId))
     if (!record) throw new Error(`unknown session ${params.sessionId}`)
+    // permission 预设走自己的写路径（一次写 sandbox + approval 两个旋钮）。
+    if (params.configId === PERMISSION_CONFIG_ID) {
+      if (typeof params.value !== 'string') throw new Error('permission preset requires a string value')
+      bridge.setPermissionPreset(record.agent.session, params.value)
+      const [presetsAfter, providersAfter, effortsAfter] = await Promise.all([
+        bridge.listPresets(),
+        bridge.listAllModels(),
+        bridge.resolveModelReasoning(record.selection.model.provider, record.selection.model.model),
+      ])
+      const effortValues: EffortOptionValue[] = effortsAfter.map(e => ({ value: e.id, name: e.name, ...(e.description !== undefined ? { description: e.description } : {}) }))
+      return { configOptions: descriptorsToV1(sessionConfigDescriptors(record.selection, presetsAfter, providersAfter, effortValues, bridge.sandboxModes(), bridge.permissionPresets(record.agent.session))) }
+    }
     const next = applyConfigOption(record.selection, params.configId, params.value)
     if (next === null) throw new Error(`unsupported config option ${params.configId} or value ${String(params.value)}`)
     // mode 切换：recompose agent 到新 preset
@@ -338,18 +376,16 @@ export function createV1App(
     if (params.configId === 'sandbox' && next.sandbox !== record.selection.sandbox) {
       try { bridge.setSandboxMode(record.agent.session, next.sandbox!) } catch (error) { logger(`sandbox switch failed: ${String(error)}`) }
     }
-    record.selection = next
-    // 模型切换后同步 agent.options，使子代理继承当前模型而非创建时的初始模型。
-    if (params.configId === 'model') {
-      core.syncAgentModel(record)
-    }
+    // model/effort 必须经 agent.model.select() 落地为持久选择：0.2 在 step
+    // preparation 之后拒绝再从 agent/request 改写 reasoningEffort。
+    core.updateSelection(record, next)
     const [presets, providers, rawEfforts] = await Promise.all([
       bridge.listPresets(),
       bridge.listAllModels(),
       bridge.resolveModelReasoning(next.model.provider, next.model.model),
     ])
     const efforts: EffortOptionValue[] = rawEfforts.map(e => ({ value: e.id, name: e.name, ...(e.description !== undefined ? { description: e.description } : {}) }))
-    return { configOptions: descriptorsToV1(sessionConfigDescriptors(next, presets, providers, efforts, bridge.sandboxModes())) }
+    return { configOptions: descriptorsToV1(sessionConfigDescriptors(next, presets, providers, efforts, bridge.sandboxModes(), bridge.permissionPresets(record.agent.session))) }
   })
 
   app.onRequest('authenticate', () => {

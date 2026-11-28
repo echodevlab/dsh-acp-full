@@ -3,7 +3,8 @@
 import type { StopReason } from '@agentclientprotocol/sdk'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
-import type { LlmCallConfig, UserMessage } from '@deepseek-ai/dsh-llm'
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import type { ReasoningEffortId } from '@deepseek-ai/dsh-llm/brand'
 import type { Session, SessionEvent, SessionId as SessionIdType } from '@deepseek-ai/dsh-session'
 import type { ApprovalOutcome, ApprovalRequest } from '@deepseek-ai/dsh-user-approval'
 import type { SessionSelection } from './config-options.ts'
@@ -17,6 +18,12 @@ export interface AcpClientCall {
 
 /** 把中立更新发到 client 的传输函数（版本相关，由 v1/v2 层注入）。 */
 export type EmitFn = (sessionId: SessionIdType, updates: readonly NeutralUpdate[]) => Promise<void>
+
+/**
+ * 连接协商出的 ACP 协议代：`session/request_permission` 的 wire 结构按代切换。
+ * v1 用 `toolCall` 顶层字段；v2 draft 用 `title` + `subject.toolCall`。
+ */
+export type ProtocolGeneration = 1 | 2
 
 export interface SessionRecord {
   sessionId: SessionIdType
@@ -53,6 +60,7 @@ export class ConnectionCore {
   readonly sessions = new Map<SessionIdType, SessionRecord>()
   private activeClient: AcpClientCall | null = null
   private emitFn: EmitFn | null = null
+  private protocolGeneration: ProtocolGeneration = 1
   private disposers: (() => void)[] = []
   private closed = false
 
@@ -76,8 +84,23 @@ export class ConnectionCore {
   }
 
   /**
-   * 注册一个 agent 句柄为受管会话，并在 agent 作用域注册 `agent/request`
-   * waterfall 把当前 model/effort 选择注入每次模型请求。
+   * 设置该连接的协议代（由 v1/v2 层在 initialize 时声明）。
+   * 决定 `session/request_permission` 的 wire 结构：v2 draft 的 schema 不接受
+   * v1 的顶层 `toolCall`，混用会让客户端拒绝该请求、审批落空。
+   * @param generation - 协商出的协议代。
+   */
+  setProtocolGeneration(generation: ProtocolGeneration): void {
+    this.protocolGeneration = generation
+  }
+
+  /**
+   * 注册一个 agent 句柄为受管会话，并把当前 model/effort 选择落到 agent 上。
+   *
+   * dsh 0.2 起，模型选择是 agent 拥有的**持久**状态：`agent.model.select()` 会把
+   * `provider`/`model`/`effort` 作为一个完整选择记录进会话日志，step preparation
+   * 之后再改 `agent/request` 的 `reasoningEffort` 会被拒绝（"proposed reasoning
+   * effort after step preparation fixed ..."）。因此这里用官方写路径，而不是
+   * 在 `agent/request` waterfall 里改写请求。
    * @param handle - 创建/恢复得到的 agent 句柄。
    * @param selection - 初始会话选择（mode/model/effort）。
    * @returns 该会话的记录。
@@ -93,24 +116,41 @@ export class ConnectionCore {
       usage: { input: 0, output: 0 },
       suppressUserMessageId: null,
     }
-    // 在 agent 作用域注册 agent/request waterfall，把 selection 的 provider/model/effort 注入请求。
-    const dispose = handle.agent.ctx.on(
-      'agent/request',
-      async (_payload, next): Promise<LlmCallConfig> => {
-        const resolved = await next()
-        const sel = record.selection
-        const { reasoningEffort: _inherited, ...rest } = resolved
-        return {
-          ...rest,
-          provider: sel.model.provider,
-          model: sel.model.model,
-          ...(sel.effort !== undefined ? { reasoningEffort: sel.effort as LlmCallConfig['reasoningEffort'] } : {}),
-        }
-      },
-    )
-    record.disposeRequestHook = dispose
+    this.applyModelSelection(record, selection)
     this.sessions.set(record.sessionId, record)
     return record
+  }
+
+  /**
+   * 把 selection 的模型与思考等级写到 agent 的持久模型选择上。
+   *
+   * 必须包含 provider/model：只写 effort 会被判为不完整的选择。没有 effort 时
+   * 显式不传，让适配器用自身默认值（`select` 不会继承上一次的 effort）。
+   * @param record - 目标会话记录。
+   * @param selection - 要落地的新选择。
+   */
+  private applyModelSelection(record: SessionRecord, selection: SessionSelection): void {
+    const model = record.agent.model
+    if (model === undefined) return
+    model.select({
+      provider: selection.model.provider,
+      model: selection.model.model,
+      ...(selection.effort !== undefined ? { reasoningEffort: selection.effort as ReasoningEffortId } : {}),
+    })
+  }
+
+  /**
+   * 更新会话选择并同步到 agent 的模型选择。
+   *
+   * config option 切换（model/effort）都走这里，保证磁盘上的选择、下一步请求、
+   * 以及子代理继承的 `agent.options` 三者一致。
+   * @param record - 目标会话记录。
+   * @param selection - 新的会话选择。
+   */
+  updateSelection(record: SessionRecord, selection: SessionSelection): void {
+    record.selection = selection
+    this.applyModelSelection(record, selection)
+    this.syncAgentModel(record)
   }
 
   /** 按 id 查会话记录。 */
@@ -222,14 +262,7 @@ export class ConnectionCore {
     const client = this.activeClient
     try {
       const response = await client.request('session/request_permission', {
-        sessionId: record.sessionId,
-        toolCall: {
-          toolCallId: req.callId ?? `approval-${Date.now()}`,
-          title: req.toolName,
-          name: req.toolName,
-          kind: 'other',
-          status: 'pending',
-        },
+        ...this.permissionRequest(record, req),
         options: [
           { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
           { optionId: 'reject-once', name: 'Reject once', kind: 'reject_once' },
@@ -246,6 +279,31 @@ export class ConnectionCore {
       this.logger(`permission bridge failed: ${String(error)}`)
       return next()
     }
+  }
+
+  /**
+   * 一次审批请求的 wire 主体（不含 options）：按协商的协议代生成。
+   *
+   * v1 wire：`sessionId` + 顶层 `toolCall`。
+   * v2 draft wire：`sessionId` + `title` + `subject: { type: 'tool_call', toolCall }`，
+   * `title` 是必填字段、顶层 `toolCall` 不再存在。用 v1 结构请求 v2 客户端会被
+   * schema 拒绝（Invalid params），审批随之落空。
+   * @param record - 请求所属会话。
+   * @param req - dsh 审批请求。
+   * @returns 可直接上线的请求主体。
+   */
+  private permissionRequest(record: SessionRecord, req: ApprovalRequest): Record<string, unknown> {
+    const toolCall = {
+      toolCallId: req.callId ?? `approval-${Date.now()}`,
+      title: req.toolName,
+      name: req.toolName,
+      kind: 'other',
+      status: 'pending',
+    }
+    if (this.protocolGeneration === 2) {
+      return { sessionId: record.sessionId, title: req.toolName, subject: { type: 'tool_call', toolCall } }
+    }
+    return { sessionId: record.sessionId, toolCall }
   }
 
   private recordFor(agent: Agent): SessionRecord | undefined {

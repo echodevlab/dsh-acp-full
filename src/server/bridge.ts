@@ -9,7 +9,9 @@ import type { SessionQueryEngine } from '@deepseek-ai/dsh-session-query'
 import type { SandboxMode } from '@deepseek-ai/dsh-sandbox'
 import { SANDBOX_MODES, setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
 import type { SandboxPolicyService } from '@deepseek-ai/dsh-sandbox-policy'
-import type { AcpFullConfig } from '../types.ts'
+import type { PermissionPresetService } from '@deepseek-ai/dsh-permission-presets'
+import type { PermissionPresetEntry } from './config-options.ts'
+import type { AcpFullConfig, ClientRuntimeMode } from '../types.ts'
 import type { ModelSelection } from './config-options.ts'
 
 export interface NewSessionSpec {
@@ -98,7 +100,9 @@ export class DshBridge {
    */
   async readSessionEvents(sessionId: string): Promise<readonly SessionEvent[]> {
     const live = this.ctx.sessions.get(SessionId(sessionId))
-    if (live) return live.events
+    // dsh 0.2 弃用了同步事件读取（`session.events`），`snapshotEvents()` 是完整的
+    // 不可变快照——比 `ownEvents()` 更合适，因为 fork/回放需要含继承前缀的规范历史。
+    if (live) return live.snapshotEvents()
     const query = this.ctx.get('session-query') as SessionQueryEngine | undefined
     if (query) {
       const log = await query.readSession(SessionId(sessionId))
@@ -223,12 +227,28 @@ export class DshBridge {
     }
   }
 
-  /** 一个 agent preset 条目（config option 用）。 */
+  /**
+   * 一个 agent preset 条目（config option 用）。
+   *
+   * dsh 0.2 的 `ctx.agentPresets` 由 `dsh-agent-preset-registry` 提供；`AgentPreset`
+   * 额外携带 `broken`（组合失败的原因）。只暴露可用的 preset——把一个装不起来的
+   * preset 放进 mode 选择器只会让客户端切换后失败。
+   * @returns 可用的 preset id 与显示名。
+   */
   async listPresets(): Promise<{ id: string; name: string; description?: string }[]> {
-    const presets = this.ctx.get('agentPresets') as { list?: () => Promise<{ id: string; name: string; description?: string }[]> } | undefined
+    const presets = this.ctx.get('agentPresets') as {
+      list?: () => Promise<{ id: string; name?: string; description?: string; broken?: string }[]>
+    } | undefined
     if (!presets?.list) return []
     try {
-      return await presets.list()
+      const listed = await presets.list()
+      return listed
+        .filter(preset => preset.broken === undefined)
+        .map(preset => ({
+          id: preset.id,
+          name: preset.name ?? preset.id,
+          ...(preset.description !== undefined ? { description: preset.description } : {}),
+        }))
     } catch {
       return []
     }
@@ -243,6 +263,75 @@ export class DshBridge {
     const presets = this.ctx.get('agentPresets') as { recompose?: (agentCtx: Context, id: string) => Promise<unknown> } | undefined
     if (!presets?.recompose) throw new Error('agent presets service is not available; cannot switch mode')
     await presets.recompose(agentCtx, presetId)
+  }
+
+  /**
+   * 读取权限预设：进程级可选项与会话当前生效值。
+   *
+   * dsh 的 `permissionPresets` 把 sandbox 与 approval 打包成一次选择；未组合该服务
+   * 时返回 undefined，调用方回退到独立的 sandbox 选项。`current` 可能是 `custom`
+   * （旋钮组合不匹配任何预设）——它可用于展示，但不可作为切换目标。
+   * @param session - 目标会话。
+   * @returns 可选项与当前值，或 undefined（无该服务）。
+   */
+  permissionPresets(session: Session): { presets: readonly PermissionPresetEntry[]; current: string } | undefined {
+    const service = this.ctx.get('permissionPresets') as PermissionPresetService | undefined
+    if (!service) return undefined
+    try {
+      const catalog = service.catalog()
+      return {
+        presets: catalog.options.map(option => ({
+          value: option.value,
+          name: option.name,
+          ...(option.description !== undefined ? { description: option.description } : {}),
+        })),
+        current: service.current(session),
+      }
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * 切换权限预设：一次写入 sandbox 与 approval 两个旋钮事件。
+   * @param session - 目标会话。
+   * @param preset - 目标预设名。
+   * @throws 无该服务或预设不可用时。
+   */
+  setPermissionPreset(session: Session, preset: string): void {
+    const service = this.ctx.get('permissionPresets') as PermissionPresetService | undefined
+    if (!service) throw new Error('permission presets service is not available; cannot switch permission')
+    service.set(session, preset)
+  }
+
+  /**
+   * 按客户端 runtime mode 应用映射的权限预设。
+   *
+   * 客户端（如 T3 Code）自己已有审批档位；再让用户在 ACP 面板里选一次权限是重复的。
+   * 配置了 {@link AcpFullConfig.runtimeModePresets} 后，把档位翻译成预设并写入会话，
+   * 使两侧语义对齐。未映射的档位不干预当前权限。
+   * @param session - 目标会话。
+   * @param mode - 客户端上报的 runtime mode。
+   * @returns 实际应用的预设名，或 undefined（未映射/无预设服务/切换失败）。
+   */
+  applyRuntimeMode(session: Session, mode: ClientRuntimeMode): string | undefined {
+    const preset = this.config.runtimeModePresets?.[mode]
+    if (preset === undefined) return undefined
+    try {
+      this.setPermissionPreset(session, preset)
+      return preset
+    } catch {
+      // 预设不可用（服务缺失或部署未声明该预设）时不阻断 prompt：保持会话当前权限。
+      return undefined
+    }
+  }
+
+  /**
+   * 是否向客户端暴露 `permission` config option。
+   * 配置了 runtime mode 映射并显式关闭时，权限完全由客户端档位驱动。
+   */
+  exposesPermissionOption(): boolean {
+    return this.config.exposePermissionOption !== false
   }
 
   /** 全部可选的 sandbox 模式（config option 用）。 */

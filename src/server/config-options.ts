@@ -11,6 +11,13 @@ export const EFFORT_CONFIG_ID = 'effort'
 export const MODE_CONFIG_ID = 'mode'
 /** sandbox（文件沙箱模式）config option 的固定 id。 */
 export const SANDBOX_CONFIG_ID = 'sandbox'
+/**
+ * permission（权限预设）config option 的固定 id。
+ *
+ * 对应 dsh 的 `permissionPresets`：一个预设把 sandbox 与 approval 打包成一次选择，
+ * 桌面端那个「权限」下拉框就是它。有该服务时以它取代独立的 {@link SANDBOX_CONFIG_ID}。
+ */
+export const PERMISSION_CONFIG_ID = 'permission'
 
 /** 全部合法 sandbox 模式的集合（applyConfigOption 校验用）。 */
 const SANDBOX_MODES_SET: ReadonlySet<SandboxMode> = new Set(SANDBOX_MODES)
@@ -66,7 +73,7 @@ export interface ConfigOptionDescriptor {
   id: string
   name: string
   description?: string
-  category: 'mode' | 'model' | 'thought_level' | 'sandbox'
+  category: 'mode' | 'model' | 'thought_level' | 'sandbox' | 'permission'
   type: 'select'
   currentValue: string
   options: { value: string; name: string; description?: string }[]
@@ -175,6 +182,38 @@ export function sandboxConfigDescriptor(modes: readonly SandboxMode[], currentSa
   }
 }
 
+/** 一个权限预设条目（`permissionPresets.catalog()` 的选项）。 */
+export interface PermissionPresetEntry {
+  value: string
+  name: string
+  description?: string
+}
+
+/**
+ * 构造 permission（权限预设）config option 的中立描述。
+ *
+ * `currentValue` 是会话的**有效**预设：可能是 `custom`（旋钮组合不匹配任何预设），
+ * 它只用于展示当前状态、不可选；因此当 current 不在可选项里时仍然如实上报，
+ * 而 options 只列出真正可切换的预设。
+ * @param presets - 进程级可选预设。
+ * @param current - 当前生效的预设名（含 `custom`）。
+ */
+export function permissionConfigDescriptor(
+  presets: readonly PermissionPresetEntry[],
+  current: string,
+): ConfigOptionDescriptor | null {
+  if (presets.length === 0) return null
+  return {
+    id: PERMISSION_CONFIG_ID,
+    name: 'Permission',
+    description: 'Sandbox and approval policy, bundled (includes Auto review when enabled)',
+    category: 'permission',
+    type: 'select',
+    currentValue: current,
+    options: presets.map(p => ({ value: p.value, name: p.name, ...(p.description !== undefined ? { description: p.description } : {}) })),
+  }
+}
+
 /**
  * 构造当前会话的 config option 描述列表（mode + model + effort + sandbox）。
  * mode 切换 dsh 的 agent preset（Standard / PTC / Minimal / …）。
@@ -190,14 +229,19 @@ export function sessionConfigDescriptors(
   providers: readonly ProviderModels[],
   efforts: readonly EffortOptionValue[],
   sandboxModes: readonly SandboxMode[] = [],
+  permission?: { presets: readonly PermissionPresetEntry[]; current: string },
 ): ConfigOptionDescriptor[] {
   const effort = effortConfigDescriptor(efforts, selection.effort)
-  const sandbox = sandboxConfigDescriptor(sandboxModes, selection.sandbox)
+  // 有 permissionPresets 时由它统一管理 sandbox + approval，不再单独列 sandbox，
+  // 否则两个控件会互相覆盖同一份状态。
+  const permissionOption = permission === undefined ? null : permissionConfigDescriptor(permission.presets, permission.current)
+  const sandbox = permissionOption !== null ? null : sandboxConfigDescriptor(sandboxModes, selection.sandbox)
   return [
     modeConfigDescriptor(presets, selection.mode),
     modelConfigDescriptor(providers, selection.model),
     ...(effort ? [effort] : []),
     ...(sandbox ? [sandbox] : []),
+    ...(permissionOption ? [permissionOption] : []),
   ]
 }
 

@@ -18,22 +18,34 @@ describe('mapSessionEvent', () => {
     expect(updates).toEqual([{ kind: 'user_message_chunk', messageId: 'm1', content: { type: 'text', text: 'hello' } }])
   })
 
-  test('assistant/chunk text-delta → agent_message_chunk（合成 id）', () => {
-    const updates = mapSessionEvent(event('assistant/chunk', {
+  // dsh 0.2 把每个 step 的模型流随 `assistant/message` 持久化为 compact records
+  // （run = time0 + dt[] + texts[]），不再有独立的 `assistant/chunk` 事件。
+  test('assistant/message text-chunks → agent_message_chunk（合成 id）', () => {
+    const updates = mapSessionEvent(event('assistant/message', {
       turn: 2,
       step: 1,
-      chunk: { type: 'text-delta', index: 0, text: 'hi' },
+      message: { role: 'assistant', id: 'a1', content: [], source: { kind: 'model' } },
+      stream: [{ type: 'text-chunks', time0: 10, index: 0, dt: [5], texts: ['hi', ' there'] }],
     }))
-    expect(updates).toEqual([{ kind: 'agent_message_chunk', messageId: assistantMessageId(2, 1), content: { type: 'text', text: 'hi' } }])
+    expect(updates).toEqual([
+      { kind: 'agent_message_chunk', messageId: assistantMessageId(2, 1), content: { type: 'text', text: 'hi' } },
+      { kind: 'agent_message_chunk', messageId: assistantMessageId(2, 1), content: { type: 'text', text: ' there' } },
+    ])
   })
 
-  test('assistant/chunk reasoning-delta → agent_thought_chunk', () => {
-    const updates = mapSessionEvent(event('assistant/chunk', {
+  test('assistant/message reasoning-chunks → agent_thought_chunk', () => {
+    const updates = mapSessionEvent(event('assistant/message', {
       turn: 1,
       step: 1,
-      chunk: { type: 'reasoning-delta', index: 0, text: 'thinking' },
+      message: { role: 'assistant', id: 'a2', content: [], source: { kind: 'model' } },
+      stream: [{ type: 'reasoning-chunks', time0: 1, index: 0, dt: [], texts: ['thinking'] }],
     }))
     expect(updates).toEqual([{ kind: 'agent_thought_chunk', messageId: assistantMessageId(1, 1), content: { type: 'text', text: 'thinking' } }])
+  })
+
+  test('assistant/attempt 不回放（该尝试没有 surface 内容）', () => {
+    const updates = mapSessionEvent(event('assistant/attempt', { turn: 1, step: 1, stream: [] }))
+    expect(updates).toEqual([])
   })
 
   test('tool/call → tool_call（in_progress，参数安全解析）', () => {
@@ -66,7 +78,7 @@ describe('mapSessionEvent', () => {
     const updates = mapSessionEvent(event('tool/result', {
       turn: 1,
       step: 1,
-      message: { content: [{ type: 'tool-result', toolCallId: 'c1', content: [{ type: 'text', text: 'ok' }] }] },
+      message: { role: 'tool', id: 't1', toolCallId: 'c1', content: [{ type: 'text', text: 'ok' }], source: { kind: 'tool' } },
     }))
     expect(updates).toEqual([{
       kind: 'tool_call_update',
@@ -80,7 +92,7 @@ describe('mapSessionEvent', () => {
     const updates = mapSessionEvent(event('tool/result', {
       turn: 1,
       step: 1,
-      message: { content: [{ type: 'tool-result', toolCallId: 'c1', content: [{ type: 'text', text: 'ok' }] }] },
+      message: { role: 'tool', id: 't1', toolCallId: 'c1', content: [{ type: 'text', text: 'ok' }], source: { kind: 'tool' } },
       meta: { diffs: [{ path: 'a.txt', oldText: 'old', newText: 'new' }] },
     }))
     expect(updates).toEqual([{
@@ -98,7 +110,7 @@ describe('mapSessionEvent', () => {
     const updates = mapSessionEvent(event('tool/result', {
       turn: 1,
       step: 1,
-      message: { content: [{ type: 'tool-result', toolCallId: 'c1', content: [{ type: 'text', text: 'created' }] }] },
+      message: { role: 'tool', id: 't2', toolCallId: 'c1', content: [{ type: 'text', text: 'created' }], source: { kind: 'tool' } },
       meta: { diffs: [{ path: 'new.txt', oldText: null, newText: 'fresh\n' }] },
     }))
     expect(updates[0]?.content).toEqual([
@@ -111,7 +123,7 @@ describe('mapSessionEvent', () => {
     const updates = mapSessionEvent(event('tool/result', {
       turn: 1,
       step: 1,
-      message: { content: [{ type: 'tool-result', toolCallId: 'c1', content: [{ type: 'text', text: 'boom' }], isError: true }] },
+      message: { role: 'tool', id: 't3', toolCallId: 'c1', content: [{ type: 'text', text: 'boom' }], isError: true, source: { kind: 'tool' } },
       error: { name: 'ToolError', code: 'FAILED' },
     }))
     expect(updates).toEqual([{

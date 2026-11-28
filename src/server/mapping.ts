@@ -2,8 +2,12 @@
 
 import type { StopReason, ToolCallStatus, ToolKind } from '@agentclientprotocol/sdk'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
-import type { ContentBlock as DshContentBlock } from '@deepseek-ai/dsh-llm'
+import { expandAssistantStream } from '@deepseek-ai/dsh-llm'
+import type { AssistantStreamRecord, ContentBlock as DshContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent, SessionEventMap, TurnEndReason } from '@deepseek-ai/dsh-session'
+// Side-effect type imports: declaration-merge the plugin-owned session events this mapping reads.
+import type {} from '@deepseek-ai/dsh-tool-todo'
+import type {} from '@deepseek-ai/dsh-session-title'
 
 /** 中立内容：text 立即可用；image 由传输层经附件服务异步解析字节；diff 携带文件修改。 */
 export type NeutralContent =
@@ -157,19 +161,31 @@ export function mapSessionEvent(event: SessionEvent): NeutralUpdate[] {
       if (content.length === 0) return []
       return content.map(item => ({ kind: 'user_message_chunk' as const, messageId: message.id, content: item }))
     }
-    case 'assistant/chunk': {
-      const { turn, step, chunk } = data as SessionEventMap['assistant/chunk']
+    case 'assistant/message': {
+      // 0.2 把每个 step 的完整模型流随结算事件持久化（`stream`），取代了逐块的
+      // `assistant/chunk` 事件。展开后按顺序还原 text / reasoning 增量与图片块，
+      // 客户端仍然收到与旧版相同的 chunk 序列。
+      const { turn, step, stream } = data as SessionEventMap['assistant/message']
       const messageId = assistantMessageId(turn, step)
-      if (chunk.type === 'text-delta') {
-        return [{ kind: 'agent_message_chunk', messageId, content: { type: 'text', text: chunk.text } }]
+      const updates: NeutralUpdate[] = []
+      for (const { chunk } of expandAssistantStream(stream as readonly AssistantStreamRecord[])) {
+        if (chunk.type === 'text-delta') {
+          updates.push({ kind: 'agent_message_chunk', messageId, content: { type: 'text', text: chunk.text } })
+        }
+        else if (chunk.type === 'reasoning-delta') {
+          updates.push({ kind: 'agent_thought_chunk', messageId, content: { type: 'text', text: chunk.text } })
+        }
+        else if (chunk.type === 'block-end' && chunk.block.type === 'image') {
+          updates.push({ kind: 'agent_message_chunk', messageId, content: { type: 'image', ref: chunk.block.attachment } })
+        }
       }
-      if (chunk.type === 'reasoning-delta') {
-        return [{ kind: 'agent_thought_chunk', messageId, content: { type: 'text', text: chunk.text } }]
-      }
-      if (chunk.type === 'block-end' && chunk.block.type === 'image') {
-        return [{ kind: 'agent_message_chunk', messageId, content: { type: 'image', ref: chunk.block.attachment } }]
-      }
-      return [] // block-start / tool-call-delta / usage / finish 与未知 chunk
+      return updates
+    }
+    case 'assistant/attempt': {
+      // 0.2 起模型流以 `assistant/message.stream` 的形式随结算事件持久化，
+      // 不再有独立的 `assistant/chunk` 事件。注意：这一事件不产生模型可见消息
+      // （失败/重试的尝试被保留，但没有 surface 内容），因此不回放给客户端。
+      return []
     }
     case 'tool/call': {
       const { callId, name, arguments: raw } = data as SessionEventMap['tool/call']
@@ -185,14 +201,15 @@ export function mapSessionEvent(event: SessionEvent): NeutralUpdate[] {
     }
     case 'tool/result': {
       const { message, error } = data as SessionEventMap['tool/result']
-      const block = message.content[0]
-      const failed = error !== undefined || block?.isError === true
-      const textContent = block ? contentToNeutral(block.content) : undefined
+      // 0.2 的 `message` 本身就是 ToolResultMessage：`content`/`isError`/`toolCallId`
+      // 都在它上面，不再嵌一层 content block。
+      const failed = error !== undefined || message.isError === true
+      const textContent = contentToNeutral(message.content)
       // 从 tool/result 事件的 meta 字段提取文件修改 diff（dsh-tool-fs 写入的 { diffs: FileDiff[] }）。
       const diffs = diffsFromResultMeta((data as { meta?: unknown }).meta)
       return [{
         kind: 'tool_call_update' as const,
-        toolCallId: block?.toolCallId ?? '',
+        toolCallId: message.toolCallId,
         status: failed ? 'failed' : 'completed',
         ...(failed ? { toolKind: 'other' as ToolKind } : {}),
         content: textContent !== undefined || diffs.length > 0
@@ -205,7 +222,11 @@ export function mapSessionEvent(event: SessionEvent): NeutralUpdate[] {
       if (todos.length === 0) return [{ kind: 'plan_removed' }]
       return [{
         kind: 'plan' as const,
-        entries: todos.map(todo => ({ content: todo.content, priority: 'medium' as const, status: todo.status })),
+        entries: todos.map((todo: { content: string; status: NeutralPlanEntry['status'] }) => ({
+          content: todo.content,
+          priority: 'medium' as const,
+          status: todo.status,
+        })),
       }]
     }
     case 'request/header': {

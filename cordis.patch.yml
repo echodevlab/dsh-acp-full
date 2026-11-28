@@ -4,10 +4,21 @@
 # README.zh.md). The `dsh.bundle.patch` entry in package.json points here.
 # provider/model/maxTokens are all optional; delete the config block to let
 # the profile's own model selection decide.
+#
+# dsh 0.2 removed `@deepseek-ai/dsh-agent-presets` in favour of the preset
+# registry (`@deepseek-ai/dsh-agent-preset-registry` + one
+# `@deepseek-ai/dsh-agent-preset` declaration per preset). A preset
+# declaration is deployment configuration, not package configuration: its
+# `plugins` list is the profile's complete agent composition. The ACP profile
+# therefore brings its own declaration; this patch only mounts the server.
 - insert:
-    - id: agent-presets
-      name: '@deepseek-ai/dsh-agent-presets'
+    # The preset registry backs the `mode` config option this server exposes.
+    # `dsh-agent-preset-registry` injects `sessionProjections` and `agents`, so
+    # it must come after `dsh-base`'s rows — this insert is.
+    - id: agent-preset-registry
+      name: '@deepseek-ai/dsh-agent-preset-registry'
       config:
         default: standard
+
     - id: acp-full
       name: '@echodevlab/dsh-acp-full'

@@ -2,6 +2,8 @@
 
 import { describe, expect, test } from 'bun:test'
 import { PROTOCOL_VERSION, client } from '@agentclientprotocol/sdk'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { ConnectionCore } from '../src/server/core.ts'
 import { createV1App } from '../src/server/v1.ts'
 import { cwd, makeBridge, makeCore, makeState } from './helpers.ts'
 
@@ -163,5 +165,27 @@ describe('ACP v1 协议', () => {
     await expect(conn.agent.request('providers/set', {})).rejects.toThrow()
     await expect(conn.agent.request('logout', {})).rejects.toThrow()
     await expect(conn.agent.request('nes/start', {})).rejects.toThrow()
+  })
+
+  test('审批请求桥为 v1 wire 结构（顶层 toolCall）', async () => {
+    // 真 core：审批瀑布需要真实的 activeClient 与协议代接线。
+    const ctx = { on: () => () => {}, get: () => undefined, logger: () => ({ info: () => {} }) } as never
+    const core = new ConnectionCore(ctx, () => {})
+    const clientApp = client()
+    let seen: Record<string, unknown> | null = null
+    clientApp.onRequest('session/request_permission', ({ params }) => {
+      seen = params as Record<string, unknown>
+      return { outcome: { outcome: 'selected', optionId: 'allow-once' } }
+    })
+    const conn = clientApp.connect(createV1App(core, makeBridge(makeState()), {}, undefined, () => {}))
+    await conn.agent.request('initialize', { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} })
+
+    const agent = { session: { id: 'acp-approval' } } as unknown as Agent
+    core.sessions.set('acp-approval' as never, { sessionId: 'acp-approval', agent, selection: {} } as never)
+    const outcome = await core.onApproval({ agent, toolName: 'shell', callId: 'c1' } as never, async () => 'unavailable')
+
+    expect(outcome).toBe('allowed-once')
+    expect(seen?.toolCall).toBeTruthy()
+    expect(seen?.subject).toBeUndefined()
   })
 })

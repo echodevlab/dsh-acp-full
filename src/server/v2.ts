@@ -2,23 +2,72 @@
 
 import { isAbsolute } from 'node:path'
 import { PROTOCOL_VERSION, agent } from '@agentclientprotocol/sdk/experimental/v2'
-import type { ContentBlock as AcpContentBlock, SessionUpdate } from '@agentclientprotocol/sdk/experimental/v2'
+import type { ContentBlock as AcpContentBlock, SessionUpdate, SetSessionConfigOptionRequest } from '@agentclientprotocol/sdk/experimental/v2'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionId as SessionIdType } from '@deepseek-ai/dsh-session'
 import type { SandboxMode } from '@deepseek-ai/dsh-sandbox'
-import type { AcpFullConfig } from '../types.ts'
+import type { Session } from '@deepseek-ai/dsh-session'
+import type { AcpFullConfig, ClientRuntimeMode } from '../types.ts'
 import { DshBridge } from './bridge.ts'
 import { acpPromptToUserMessage, resolveNeutralContent } from './content.ts'
 import {
-  applyConfigOption, descriptorsToV2, sessionConfigDescriptors,
-  type EffortOptionValue, type ModelSelection, type PresetEntry, type ProviderModels, type SessionSelection,
+  applyConfigOption, descriptorsToV2, sessionConfigDescriptors, PERMISSION_CONFIG_ID,
+  type EffortOptionValue, type ModelSelection, type PermissionPresetEntry, type PresetEntry, type ProviderModels, type SessionSelection,
 } from './config-options.ts'
 import { type AcpClientCall, ConnectionCore } from './core.ts'
 import type { NeutralContent, NeutralUpdate } from './mapping.ts'
 
 /** dsh todo 列表在 v2 plan 面上的固定 planId。 */
 const TODO_PLAN_ID = 'dsh-todo'
+
+/** 客户端用 `_meta` 上报 runtime mode 时使用的键（见 `AcpFullConfig.runtimeModePresets`）。 */
+const RUNTIME_MODE_META_KEY = 't3/runtimeMode'
+
+/**
+ * 从请求的 `_meta` 里读客户端上报的 runtime mode。
+ *
+ * T3 Code 目前把 runtime mode 留在自己进程内（`runtimePolicy` 只带 runtimeMode/cwd，
+ * 不发给 agent），所以这条路径暂时收不到值；一旦客户端开始上报，这里无需改动即可生效。
+ * 同时接受标准的 `_meta` 与顶层扩展字段，避免绑定到某一种写法。
+ * @param params - 任意请求参数。
+ * @returns 合法档位，或 undefined。
+ */
+function runtimeModeOf(params: unknown): ClientRuntimeMode | undefined {
+  if (typeof params !== 'object' || params === null) return undefined
+  const record = params as Record<string, unknown>
+  const meta = record._meta
+  const candidate = (typeof meta === 'object' && meta !== null ? (meta as Record<string, unknown>)[RUNTIME_MODE_META_KEY] : undefined)
+    ?? record.runtimeMode
+  return isClientRuntimeMode(candidate) ? candidate : undefined
+}
+
+/** runtime mode 字面量校验。 */
+function isClientRuntimeMode(value: unknown): value is ClientRuntimeMode {
+  return value === 'approval-required' || value === 'auto-accept-edits' || value === 'auto' || value === 'full-access'
+}
+
+/** 本包版本，作为 ACP `initialize` 的实现版本上报（须与 package.json 一致）。 */
+const PACKAGE_VERSION = '0.2.0'
+
+/**
+ * `session/set_config_option` 的解析器：兼容省略 `type` 判别的客户端。
+ *
+ * ACP v2 draft 把取值建模为带 `type` 判别的 union（`type: 'id'` / `type: 'boolean'`），
+ * 而多数客户端（含 T3 Code）沿 v1 习惯直接发 `{ sessionId, configId, value }`。
+ * SDK 的严格 schema 会把这种载荷判成 Invalid params，配置切换全部失败。
+ * 这里把裸字符串补成 `type: 'id'`、裸布尔补成 `type: 'boolean'`，其余交给 SDK 校验。
+ * @param raw - 原始 JSON-RPC params。
+ * @returns 补齐判别后的请求参数。
+ */
+function parseSetConfigOptionRequest(raw: unknown): SetSessionConfigOptionRequest {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return raw as SetSessionConfigOptionRequest
+  const params = raw as Record<string, unknown>
+  if (params.type !== undefined) return raw as SetSessionConfigOptionRequest
+  if (typeof params.value === 'string') return { ...params, type: 'id' } as SetSessionConfigOptionRequest
+  if (typeof params.value === 'boolean') return { ...params, type: 'boolean' } as SetSessionConfigOptionRequest
+  return raw as SetSessionConfigOptionRequest
+}
 
 /**
  * 从 bridge 和插件配置解析初始会话选择（mode=preset + model + effort + sandbox）。
@@ -32,11 +81,15 @@ async function resolveInitialSelection(
   bridge: DshBridge,
   config: AcpFullConfig,
   persisted?: { model: ModelSelection; effort?: string },
-): Promise<{ selection: SessionSelection; presets: PresetEntry[]; providers: ProviderModels[]; efforts: EffortOptionValue[]; sandboxModes: readonly SandboxMode[] }> {
+  session?: Session,
+): Promise<{ selection: SessionSelection; presets: PresetEntry[]; providers: ProviderModels[]; efforts: EffortOptionValue[]; sandboxModes: readonly SandboxMode[]; permission?: { presets: readonly PermissionPresetEntry[]; current: string } }> {
   const [presets, providers] = await Promise.all([bridge.listPresets(), bridge.listAllModels()])
-  // 模型优先级：持久化恢复 > 配置覆写 > 第一个 provider 的第一个模型。
-  const provider = persisted?.model.provider ?? config.provider ?? providers[0]?.providerId ?? ''
-  const model = persisted?.model.model ?? config.model ?? providers[0]?.models[0]?.id ?? ''
+  // 模型优先级：持久化恢复 > 配置覆写 > 第一个有模型的 provider 的第一个模型。
+  // 不能直接取 `providers[0]`：有的路由（如 api-key 型）不提供模型目录，
+  // 会解析出空模型 id，首个 prompt 就会因 "has no provider/model" 失败。
+  const fallback = providers.find(entry => entry.models.length > 0)
+  const provider = persisted?.model.provider ?? config.provider ?? fallback?.providerId ?? ''
+  const model = persisted?.model.model ?? config.model ?? fallback?.models[0]?.id ?? ''
   const mode = presets[0]?.id ?? 'standard'
   const sandboxModes = bridge.sandboxModes()
   const sandbox = config.sandbox ?? bridge.defaultSandboxMode()
@@ -48,7 +101,9 @@ async function resolveInitialSelection(
   }
   const rawEfforts = await bridge.resolveModelReasoning(provider, model)
   const efforts: EffortOptionValue[] = rawEfforts.map(e => ({ value: e.id, name: e.name, ...(e.description !== undefined ? { description: e.description } : {}) }))
-  return { selection, presets, providers, efforts, sandboxModes }
+  // 有 permissionPresets 时由它决定 sandbox/approval，选项面以预设为准。
+  const permission = session === undefined ? undefined : bridge.permissionPresets(session)
+  return { selection, presets, providers, efforts, sandboxModes, ...(permission !== undefined ? { permission } : {}) }
 }
 
 /** v2 能力声明：与真实实现面对齐。 */
@@ -195,10 +250,11 @@ export function createV2App(
   const app = agent()
 
   app.onRequest('initialize', ({ client }) => {
+    core.setProtocolGeneration(2)
     core.activate(client, (sessionId, updates) => emitV2(client, sessionId, updates, attachments))
     return {
       protocolVersion: PROTOCOL_VERSION,
-      info: { name: 'dsh-acp-full', title: 'DeepSeek Harness ACP Server', version: '0.1.0' },
+      info: { name: 'dsh-acp-full', title: 'DeepSeek Harness ACP Server', version: PACKAGE_VERSION },
       capabilities: CAPABILITIES,
     }
   })
@@ -215,12 +271,17 @@ export function createV2App(
       try { bridge.setSandboxMode(handle.agent.session, config.sandbox) } catch (error) { logger(`sandbox override failed: ${String(error)}`) }
     }
     const record = core.register(handle, selection)
-    return { sessionId: record.sessionId, configOptions: descriptorsToV2(sessionConfigDescriptors(record.selection, presets, providers, efforts, sandboxModes)) }
+    // permissionPresets 读的是会话旋钮状态，必须在 register 之后、用真实 session 取。
+    const permission = bridge.exposesPermissionOption() ? bridge.permissionPresets(record.agent.session) : undefined
+    return { sessionId: record.sessionId, configOptions: descriptorsToV2(sessionConfigDescriptors(record.selection, presets, providers, efforts, sandboxModes, permission)) }
   })
 
   app.onRequest('session/prompt', async ({ params }) => {
     const record = core.get(SessionId(params.sessionId))
     if (!record) throw new Error(`unknown session ${params.sessionId}`)
+    // 客户端上报了 runtime mode 时先翻译成权限预设，使 ACP 侧权限跟随客户端档位。
+    const mode = runtimeModeOf(params)
+    if (mode !== undefined) bridge.applyRuntimeMode(record.agent.session, mode)
     // v2 与 v1 的 ContentBlock 结构相同，仅 Annotations 等装饰字段类型声明不同。
     const prompt = params.prompt as unknown as AcpContentBlock[]
     const message = await acpPromptToUserMessage(prompt, attachments)
@@ -267,7 +328,8 @@ export function createV2App(
       bridge.resolveModelReasoning(record.selection.model.provider, record.selection.model.model),
     ])
     const efforts: EffortOptionValue[] = rawEfforts.map(e => ({ value: e.id, name: e.name, ...(e.description !== undefined ? { description: e.description } : {}) }))
-    return { sessionId: record.sessionId, configOptions: descriptorsToV2(sessionConfigDescriptors(record.selection, presets, providers, efforts, sandboxModes)) }
+    const permission = bridge.permissionPresets(record.agent.session)
+    return { sessionId: record.sessionId, configOptions: descriptorsToV2(sessionConfigDescriptors(record.selection, presets, providers, efforts, sandboxModes, permission)) }
   })
 
   app.onRequest('session/resume', async ({ params }) => {
@@ -279,17 +341,40 @@ export function createV2App(
     // resume 后从会话事件日志解析已持久化的 sandbox 覆写。
     const resumedSandbox = bridge.resolveSandboxMode(handle.agent.session)
     const record = core.register(handle, { ...selection, ...(resumedSandbox !== undefined ? { sandbox: resumedSandbox } : {}) })
-    // ACP 协议：session/resume MUST NOT replay 对话历史（与 session/load 相反）。
-    return { configOptions: descriptorsToV2(sessionConfigDescriptors(record.selection, presets, providers, efforts, sandboxModes)) }
+    // ACP v2：replayFrom 缺省时不回放历史；`{ type: 'start' }` 时先回放完整对话再响应。
+    // 客户端（如 T3 Code）把 session/load 映射到带 replayFrom:start 的 session/resume。
+    // 未知游标按协议拒绝，不猜测回放起点。
+    if (params.replayFrom !== undefined && params.replayFrom !== null) {
+      if (params.replayFrom.type !== 'start') {
+        throw new Error(`unsupported replay cursor ${String(params.replayFrom.type)}; only 'start' is supported`)
+      }
+      await core.replay(record, handle.agent.session.snapshotEvents())
+    }
+    const permission = bridge.permissionPresets(record.agent.session)
+    return { configOptions: descriptorsToV2(sessionConfigDescriptors(record.selection, presets, providers, efforts, sandboxModes, permission)) }
   })
 
   app.onRequest('session/close', async ({ params }) => {
     await core.closeSession(SessionId(params.sessionId))
   })
 
-  app.onRequest('session/set_config_option', async ({ params }) => {
+  app.onRequest('session/set_config_option', parseSetConfigOptionRequest, async ({ params }) => {
     const record = core.get(SessionId(params.sessionId))
     if (!record) throw new Error(`unknown session ${params.sessionId}`)
+    // permission 预设走自己的写路径（一次写 sandbox + approval 两个旋钮），
+    // 不经过 applyConfigOption 的会话选择。
+    if (params.configId === PERMISSION_CONFIG_ID) {
+      if (typeof params.value !== 'string') throw new Error('permission preset requires a string value')
+      bridge.setPermissionPreset(record.agent.session, params.value)
+      const presetsNow = bridge.permissionPresets(record.agent.session)
+      const [presetsAfter, providersAfter, effortsAfter] = await Promise.all([
+        bridge.listPresets(),
+        bridge.listAllModels(),
+        bridge.resolveModelReasoning(record.selection.model.provider, record.selection.model.model),
+      ])
+      const effortValues: EffortOptionValue[] = effortsAfter.map(e => ({ value: e.id, name: e.name, ...(e.description !== undefined ? { description: e.description } : {}) }))
+      return { configOptions: descriptorsToV2(sessionConfigDescriptors(record.selection, presetsAfter, providersAfter, effortValues, bridge.sandboxModes(), presetsNow)) }
+    }
     const next = applyConfigOption(record.selection, params.configId, params.value as string | boolean)
     if (next === null) throw new Error(`unsupported config option ${params.configId} or value ${String(params.value)}`)
     // mode 切换：recompose agent 到新 preset
@@ -300,18 +385,17 @@ export function createV2App(
     if (params.configId === 'sandbox' && next.sandbox !== record.selection.sandbox) {
       try { bridge.setSandboxMode(record.agent.session, next.sandbox!) } catch (error) { logger(`sandbox switch failed: ${String(error)}`) }
     }
-    record.selection = next
-    // 模型切换后同步 agent.options，使子代理继承当前模型而非创建时的初始模型。
-    if (params.configId === 'model') {
-      core.syncAgentModel(record)
-    }
+    // model/effort 必须经 agent.model.select() 落地为持久选择：0.2 在 step
+    // preparation 之后拒绝再从 agent/request 改写 reasoningEffort。
+    core.updateSelection(record, next)
     const [presets, providers, rawEfforts] = await Promise.all([
       bridge.listPresets(),
       bridge.listAllModels(),
       bridge.resolveModelReasoning(next.model.provider, next.model.model),
     ])
     const efforts: EffortOptionValue[] = rawEfforts.map(e => ({ value: e.id, name: e.name, ...(e.description !== undefined ? { description: e.description } : {}) }))
-    return { configOptions: descriptorsToV2(sessionConfigDescriptors(next, presets, providers, efforts, bridge.sandboxModes())) }
+    const permission = bridge.permissionPresets(record.agent.session)
+    return { configOptions: descriptorsToV2(sessionConfigDescriptors(next, presets, providers, efforts, bridge.sandboxModes(), permission)) }
   })
 
   app.onRequest('auth/login', () => {

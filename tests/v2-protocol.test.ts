@@ -2,6 +2,8 @@
 
 import { describe, expect, test } from 'bun:test'
 import { PROTOCOL_VERSION, client } from '@agentclientprotocol/sdk/experimental/v2'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { ConnectionCore } from '../src/server/core.ts'
 import { createV2App } from '../src/server/v2.ts'
 import { cwd, makeBridge, makeCore, makeState } from './helpers.ts'
 
@@ -154,6 +156,114 @@ describe('ACP v2 协议', () => {
     })).rejects.toThrow()
   })
 
+  test('session/set_config_option 接受省略 type 判别的载荷（T3 Code 习惯）', async () => {
+    const { conn } = connect()
+    await initialize(conn)
+    const created = await conn.agent.request('session/new', { cwd, mcpServers: [] })
+    // ACP v2 把取值建模为带 type 判别的 union；客户端沿 v1 习惯直接发裸值。
+    const response = await conn.agent.request('session/set_config_option', {
+      sessionId: created.sessionId,
+      configId: 'model',
+      value: 'deepseek/deepseek-chat',
+    } as never)
+    const modelOption = response.configOptions.find((o: { configId: string }) => o.configId === 'model')
+    expect(modelOption.currentValue).toBe('deepseek/deepseek-chat')
+  })
+
+  test('session/resume 按 replayFrom:start 回放完整历史', async () => {
+    const { conn, state } = connect()
+    await initialize(conn)
+    await conn.agent.request('session/resume', {
+      sessionId: 'persisted-1',
+      cwd,
+      mcpServers: [],
+      replayFrom: { type: 'start' },
+    })
+    // session/load 语义在 v2 由 replayFrom 表达；无游标时不得回放。
+    expect(state.replays).toBe(1)
+  })
+
+  test('session/resume 无 replayFrom 时不回放历史', async () => {
+    const { conn, state } = connect()
+    await initialize(conn)
+    await conn.agent.request('session/resume', { sessionId: 'persisted-1', cwd, mcpServers: [] })
+    expect(state.replays).toBe(0)
+  })
+
+  test('session/resume 拒绝未知 replayFrom 游标', async () => {
+    const { conn } = connect()
+    await initialize(conn)
+    await expect(conn.agent.request('session/resume', {
+      sessionId: 'persisted-1',
+      cwd,
+      mcpServers: [],
+      replayFrom: { type: 'future-cursor' },
+    } as never)).rejects.toThrow()
+  })
+
+  test('有 permissionPresets 时以预设取代独立 sandbox 选项', async () => {
+    // 两个控件会覆盖同一份状态，因此只能出现其一。
+    const state = makeState()
+    const bridge = makeBridge(state)
+    const withPresets = {
+      ...bridge,
+      permissionPresets: () => ({
+        presets: [
+          { value: 'workspace-write', name: 'Workspace write' },
+          { value: 'danger-full-access', name: 'Full access' },
+          { value: 'auto', name: 'Auto review' },
+        ],
+        current: 'workspace-write',
+      }),
+      setPermissionPreset: (session: unknown, preset: string) => {
+        state.permissionSwitches.push({ session, preset })
+      },
+    } as unknown as typeof bridge
+    const app = createV2App(makeCore(state), withPresets, {}, undefined, () => {})
+    const conn = client().connect(app)
+    await initialize(conn)
+    const created = await conn.agent.request('session/new', { cwd, mcpServers: [] })
+    const ids = created.configOptions.map(o => o.configId)
+    expect(ids).toContain('permission')
+    expect(ids).not.toContain('sandbox')
+    const permission = created.configOptions.find(o => o.configId === 'permission')
+    expect(permission?.currentValue).toBe('workspace-write')
+    expect(permission?.options.map(o => o.value)).toContain('auto')
+  })
+
+  test('session/set_config_option 切换权限预设走预设写路径', async () => {
+    const state = makeState()
+    const bridge = makeBridge(state)
+    let current = 'workspace-write'
+    const withPresets = {
+      ...bridge,
+      permissionPresets: () => ({
+        presets: [
+          { value: 'workspace-write', name: 'Workspace write' },
+          { value: 'danger-full-access', name: 'Full access' },
+          { value: 'auto', name: 'Auto review' },
+        ],
+        current,
+      }),
+      setPermissionPreset: (_session: unknown, preset: string) => {
+        state.permissionSwitches.push({ preset })
+        current = preset
+      },
+    } as unknown as typeof bridge
+    const app = createV2App(makeCore(state), withPresets, {}, undefined, () => {})
+    const conn = client().connect(app)
+    await initialize(conn)
+    const created = await conn.agent.request('session/new', { cwd, mcpServers: [] })
+    const response = await conn.agent.request('session/set_config_option', {
+      sessionId: created.sessionId,
+      configId: 'permission',
+      value: 'auto',
+    } as never)
+    const permission = response.configOptions.find(o => o.configId === 'permission')
+    expect(permission?.currentValue).toBe('auto')
+    expect(state.permissionSwitches).toEqual([{ preset: 'auto' }])
+  })
+
   test('不支持的请求面被拒绝', async () => {
     const { conn } = connect()
     await initialize(conn)
@@ -162,5 +272,32 @@ describe('ACP v2 协议', () => {
     await expect(conn.agent.request('session/set_config_option', { sessionId: 's1', option: { configId: 'x', value: true } })).rejects.toThrow()
     await expect(conn.agent.request('mcp/message', {})).rejects.toThrow()
     await expect(conn.agent.request('nes/start', {})).rejects.toThrow()
+  })
+
+  test('审批请求桥为 v2 wire 结构（title + subject.toolCall）', async () => {
+    // ACP v2 的 schema 没有顶层 toolCall；混用 v1 结构会被客户端拒绝、审批落空。
+    const ctx = { on: () => () => {}, get: () => undefined, logger: () => ({ info: () => {} }) } as never
+    const core = new ConnectionCore(ctx, () => {})
+    const clientApp = client()
+    let seen: Record<string, unknown> | null = null
+    clientApp.onRequest('session/request_permission', ({ params }) => {
+      seen = params as Record<string, unknown>
+      return { outcome: { outcome: 'selected', optionId: 'allow-once' } }
+    })
+    const conn = clientApp.connect(createV2App(core, makeBridge(makeState()), {}, undefined, () => {}))
+    await conn.agent.request('initialize', {
+      protocolVersion: PROTOCOL_VERSION,
+      capabilities: {},
+      info: { name: 'test-client', title: 'Test Client', version: '0.0.0' },
+    })
+
+    const agent = { session: { id: 'acp-approval' } } as unknown as Agent
+    core.sessions.set('acp-approval' as never, { sessionId: 'acp-approval', agent, selection: {} } as never)
+    const outcome = await core.onApproval({ agent, toolName: 'shell', callId: 'c1' } as never, async () => 'unavailable')
+
+    expect(outcome).toBe('allowed-once')
+    expect(seen?.title).toBe('shell')
+    expect((seen?.subject as { type?: string })?.type).toBe('tool_call')
+    expect(seen?.toolCall).toBeUndefined()
   })
 })
