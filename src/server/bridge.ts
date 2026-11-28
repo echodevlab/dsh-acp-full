@@ -125,6 +125,33 @@ export class DshBridge {
   }
 
   /**
+   * 读一个会话的标题（`session/list` 用）。
+   *
+   * 优先顺序：session-query 的标题折叠（live + 持久化统一视图），回退到直接读
+   * 事件日志。ACP 的 `SessionInfo.title` 是可选字段，取不到就不上报。
+   * @param sessionId - 会话 id。
+   * @returns 标题，或 undefined。
+   */
+  async sessionTitle(sessionId: string): Promise<string | undefined> {
+    const query = this.ctx.get('session-query') as
+      | { readTitle?: (id: SessionIdType) => Promise<{ title?: string } | undefined> }
+      | undefined
+    if (query?.readTitle) {
+      try {
+        const snapshot = await query.readTitle(SessionId(sessionId))
+        if (typeof snapshot?.title === 'string' && snapshot.title.length > 0) return snapshot.title
+      } catch {
+        // 回退到事件日志
+      }
+    }
+    try {
+      return this.titleFrom(await this.readSessionEvents(sessionId))
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
    * 从事件日志读会话标题（最后一个 `session/title`）。
    * @param events - 会话事件日志。
    * @returns 标题或 undefined。

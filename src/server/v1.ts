@@ -1,7 +1,7 @@
 /** ACP v1 agent 处理器。@module dsh-acp-full/server/v1 */
 
 import { isAbsolute } from 'node:path'
-import { PROTOCOL_VERSION, agent } from '@agentclientprotocol/sdk'
+import { PROTOCOL_VERSION, RequestError, agent } from '@agentclientprotocol/sdk'
 import type { ContentBlock as AcpContentBlock, SessionId as AcpSessionId, SessionUpdate } from '@agentclientprotocol/sdk'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -108,6 +108,13 @@ function sessionSetupExtras(
 }
 
 /** v1 能力声明：与真实实现面对齐。 */
+/**
+ * v1 能力声明：只声明真正实现的面。
+ *
+ * `additionalDirectories` 不在此列——ACP 规定声明 `{}` 即表示支持该字段，而 dsh
+ * 的会话上下文只有单一 cwd，声明了却忽略会让客户端误以为工作区范围生效。
+ * `delete` 同理不声明（日志仅追加）。
+ */
 const AGENT_CAPABILITIES = {
   loadSession: true,
   promptCapabilities: { image: true, audio: false, embeddedContext: true },
@@ -116,7 +123,6 @@ const AGENT_CAPABILITIES = {
     fork: {},
     resume: {},
     close: {},
-    additionalDirectories: {},
   },
 }
 
@@ -257,19 +263,29 @@ export function createV1App(
 
   app.onRequest('session/fork', async ({ params }) => {
     if (!isAbsolute(params.cwd)) throw new Error(`cwd must be an absolute path: ${params.cwd}`)
+    // ACP 不要求 fork 的源会话在本连接上处于 live：持久化日志就足够。
+    // 模型选择优先取 live 记录，否则从 `request/header` 快照重建。
     const parent = core.get(SessionId(params.sessionId))
-    if (!parent) throw new Error(`session ${params.sessionId} is not live on this connection; fork requires a live parent`)
     const events = await bridge.readSessionEvents(params.sessionId)
+    const parentModel = parent?.selection.model ?? bridge.resolvePersistedModel(events)?.model
+    if (parentModel === undefined) {
+      throw new Error(`cannot fork session ${params.sessionId}: its log records no provider/model to inherit`)
+    }
     const handle = await bridge.createSession({
       cwd: params.cwd,
-      model: parent.selection.model,
+      model: parentModel,
       seed: bridge.forkSeed(events),
       parentSession: SessionId(params.sessionId),
     })
     // fork 继承父会话的模型选择；sandbox 模式从新会话事件日志解析（seed 继承父覆写）。
     const sandboxModes = bridge.sandboxModes()
     const inheritedSandbox = bridge.resolveSandboxMode(handle.agent.session)
-    const record = core.register(handle, { ...parent.selection, ...(inheritedSandbox !== undefined ? { sandbox: inheritedSandbox } : {}) })
+    // 父会话非 live 时没有完整 selection，按重建出的模型选择 + 默认 mode 组合。
+    const parentSelection: SessionSelection = parent?.selection ?? {
+      mode: 'standard',
+      model: parentModel,
+    }
+    const record = core.register(handle, { ...parentSelection, ...(inheritedSandbox !== undefined ? { sandbox: inheritedSandbox } : {}) })
     const [presets, rawEfforts] = await Promise.all([
       bridge.listPresets(),
       bridge.resolveModelReasoning(record.selection.model.provider, record.selection.model.model),
@@ -293,8 +309,10 @@ export function createV1App(
     return { sessions }
   })
 
+  // Not advertised in capabilities (dsh logs are append-only), so ACP expects
+  // method_not_found rather than an internal error.
   app.onRequest('session/delete', () => {
-    throw new Error('session deletion is not supported: dsh persisted logs are append-only')
+    throw RequestError.methodNotFound('session/delete')
   })
 
   app.onRequest('session/resume', async ({ params }) => {
@@ -388,34 +406,37 @@ export function createV1App(
     return { configOptions: descriptorsToV1(sessionConfigDescriptors(next, presets, providers, efforts, bridge.sandboxModes(), bridge.permissionPresets(record.agent.session))) }
   })
 
+  // ACP: a method the agent does not advertise must answer -32601, not a generic
+  // internal error — clients treat -32603 as a server fault rather than an
+  // unsupported surface.
   app.onRequest('authenticate', () => {
-    throw new Error('authentication is not supported by dsh-acp-full')
+    throw RequestError.methodNotFound('authenticate')
   })
 
   app.onRequest('providers/list', () => ({ providers: bridge.listProviders() }))
 
   app.onRequest('providers/set', () => {
-    throw new Error('provider selection is owned by the dsh deployment configuration')
+    throw RequestError.methodNotFound('providers/set')
   })
 
   app.onRequest('providers/disable', () => {
-    throw new Error('provider selection is owned by the dsh deployment configuration')
+    throw RequestError.methodNotFound('providers/disable')
   })
 
   app.onRequest('logout', () => {
-    throw new Error('authentication is not supported by dsh-acp-full')
+    throw RequestError.methodNotFound('logout')
   })
 
   app.onRequest('nes/start', () => {
-    throw new Error('NES is not supported by dsh')
+    throw RequestError.methodNotFound('nes/start')
   })
 
   app.onRequest('nes/suggest', () => {
-    throw new Error('NES is not supported by dsh')
+    throw RequestError.methodNotFound('nes/suggest')
   })
 
   app.onRequest('nes/close', () => {
-    throw new Error('NES is not supported by dsh')
+    throw RequestError.methodNotFound('nes/close')
   })
 
   app.onNotification('session/cancel', ({ params }) => {

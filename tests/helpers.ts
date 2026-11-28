@@ -49,6 +49,7 @@ export function makeBridge(state: FakeState): DshBridge {
     },
     readSessionEvents: async () => [],
     resolvePersistedModel: () => state.persistedModel,
+    sessionTitle: async () => 'Test session',
     forkSeed: (events: readonly unknown[]) => events,
     listSessions: async () => [{
       header: { version: 0, id: SessionId('s1'), createdAt: 0, cwd },
@@ -105,6 +106,10 @@ export function makeCore(state: FakeState): ConnectionCore {
     async drive() {
       state.prompts++
       return { stopReason: 'end_turn', inputTokens: 3, outputTokens: 2 }
+    },
+    accept() {
+      state.prompts++
+      return { completion: Promise.resolve({ stopReason: 'end_turn', inputTokens: 3, outputTokens: 2 }) }
     },
     cancel(record: { sessionId: SessionIdType }) {
       state.cancelled.push(record.sessionId)

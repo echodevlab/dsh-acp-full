@@ -303,6 +303,22 @@ The connection router reads the client's `initialize` request and dispatches to 
 | document notifications | ignored | ignored |
 | MCP client connections | no | no |
 
+Everything in the "no" rows answers JSON-RPC **-32601 method not found**, the code ACP defines
+for a surface the agent does not implement, rather than a generic internal error. The advertised
+capabilities match what is actually implemented: `additionalDirectories` and `session/delete` are
+not declared, because dsh sessions hold a single `cwd` and its logs are append-only.
+
+Prompt lifecycle differs per generation, per spec:
+
+| | ACP v1 | ACP v2 draft |
+| --- | --- | --- |
+| `session/prompt` responds | after the turn settles, carrying `stopReason` (+ `usage`) | immediately, acknowledging acceptance |
+| Completion is signalled by | that response | the idle `state_update` (`stopReason` attached) |
+
+`session/list` reports `title` from the session log when one is recorded, and `session/fork`
+accepts any session id — a persisted log is enough; the parent does not have to be live on the
+connection.
+
 ### Prompt content
 
 - `text` → dsh text blocks.

@@ -1,7 +1,7 @@
 /** ACP v2 draft agent 处理器。@module dsh-acp-full/server/v2 */
 
 import { isAbsolute } from 'node:path'
-import { PROTOCOL_VERSION, agent } from '@agentclientprotocol/sdk/experimental/v2'
+import { PROTOCOL_VERSION, RequestError, agent } from '@agentclientprotocol/sdk/experimental/v2'
 import type { ContentBlock as AcpContentBlock, SessionUpdate, SetSessionConfigOptionRequest } from '@agentclientprotocol/sdk/experimental/v2'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -107,11 +107,17 @@ async function resolveInitialSelection(
 }
 
 /** v2 能力声明：与真实实现面对齐。 */
+/**
+ * v2 能力声明：只声明真正实现的面。
+ *
+ * `additionalDirectories` 不在此列——ACP 规定声明 `{}` 即表示支持该字段，而
+ * dsh 的会话上下文只有单一 cwd，收到额外根目录也无法生效；声明了却忽略会让
+ * 客户端以为工作区范围生效了。`delete` 同理不声明（日志仅追加）。
+ */
 const CAPABILITIES = {
   session: {
     prompt: { image: {}, embeddedContext: {} },
     fork: {},
-    additionalDirectories: {},
   },
 }
 
@@ -285,8 +291,12 @@ export function createV2App(
     // v2 与 v1 的 ContentBlock 结构相同，仅 Annotations 等装饰字段类型声明不同。
     const prompt = params.prompt as unknown as AcpContentBlock[]
     const message = await acpPromptToUserMessage(prompt, attachments)
-    await core.drive(record, message)
-    return {} // v2 的 stop reason 经 state_update (idle) 通知传达
+    // ACP v2：响应只表示"已接受"，完成（含 stopReason）经 state_update 通知传达。
+    // 这里必须立即返回，否则客户端在整个 turn 期间都收不到响应。
+    const accepted = core.accept(record, message)
+    // 结算在后台进行；失败只记日志——客户端看到的是 idle/turn 失败更新。
+    void accepted.completion.catch(error => logger(`prompt failed: ${String(error)}`))
+    return {}
   })
 
   app.onRequest('session/list', async () => {
@@ -294,34 +304,49 @@ export function createV2App(
     const sessions = []
     for (const item of listed) {
       if (item.header.cwd === undefined) continue
+      // ACP 的 SessionInfo 允许 title/updatedAt；dsh 的标题是 `session/title` 事件，
+      // 折叠失败不应让整个 list 失败，故按会话单独兜底。
+      const title = await bridge.sessionTitle(item.header.id).catch(() => undefined)
       sessions.push({
         sessionId: item.header.id,
         cwd: item.header.cwd,
         updatedAt: new Date(item.header.createdAt).toISOString(),
+        ...(title !== undefined ? { title } : {}),
       })
     }
     return { sessions }
   })
 
+  // Not advertised (dsh logs are append-only), so ACP expects method_not_found.
   app.onRequest('session/delete', () => {
-    throw new Error('session deletion is not supported: dsh persisted logs are append-only')
+    throw RequestError.methodNotFound('session/delete')
   })
 
   app.onRequest('session/fork', async ({ params }) => {
     if (!isAbsolute(params.cwd)) throw new Error(`cwd must be an absolute path: ${params.cwd}`)
+    // ACP 不要求 fork 的源会话在本连接上处于 live：持久化日志就足够。
+    // 模型选择优先取 live 记录，否则从 `request/header` 快照重建。
     const parent = core.get(SessionId(params.sessionId))
-    if (!parent) throw new Error(`session ${params.sessionId} is not live on this connection; fork requires a live parent`)
     const events = await bridge.readSessionEvents(params.sessionId)
+    const parentModel = parent?.selection.model ?? bridge.resolvePersistedModel(events)?.model
+    if (parentModel === undefined) {
+      throw new Error(`cannot fork session ${params.sessionId}: its log records no provider/model to inherit`)
+    }
     const handle = await bridge.createSession({
       cwd: params.cwd,
-      model: parent.selection.model,
+      model: parentModel,
       seed: bridge.forkSeed(events),
       parentSession: SessionId(params.sessionId),
     })
     // fork 继承父会话的模型选择；sandbox 模式从新会话事件日志解析（seed 继承父覆写）。
     const sandboxModes = bridge.sandboxModes()
     const inheritedSandbox = bridge.resolveSandboxMode(handle.agent.session)
-    const record = core.register(handle, { ...parent.selection, ...(inheritedSandbox !== undefined ? { sandbox: inheritedSandbox } : {}) })
+    // 父会话非 live 时没有完整 selection，按重建出的模型选择 + 默认 mode 组合。
+    const parentSelection: SessionSelection = parent?.selection ?? {
+      mode: 'standard',
+      model: parentModel,
+    }
+    const record = core.register(handle, { ...parentSelection, ...(inheritedSandbox !== undefined ? { sandbox: inheritedSandbox } : {}) })
     const [presets, providers, rawEfforts] = await Promise.all([
       bridge.listPresets(),
       bridge.listAllModels(),
@@ -398,38 +423,40 @@ export function createV2App(
     return { configOptions: descriptorsToV2(sessionConfigDescriptors(next, presets, providers, efforts, bridge.sandboxModes(), permission)) }
   })
 
+  // ACP: an unadvertised method answers -32601 so clients see an unsupported
+  // surface, not a server fault.
   app.onRequest('auth/login', () => {
-    throw new Error('authentication is not supported by dsh-acp-full')
+    throw RequestError.methodNotFound('auth/login')
   })
 
   app.onRequest('auth/logout', () => {
-    throw new Error('authentication is not supported by dsh-acp-full')
+    throw RequestError.methodNotFound('auth/logout')
   })
 
   app.onRequest('providers/list', () => ({ providers: bridge.listProviders() }))
 
   app.onRequest('providers/set', () => {
-    throw new Error('provider selection is owned by the dsh deployment configuration')
+    throw RequestError.methodNotFound('providers/set')
   })
 
   app.onRequest('providers/disable', () => {
-    throw new Error('provider selection is owned by the dsh deployment configuration')
+    throw RequestError.methodNotFound('providers/disable')
   })
 
   app.onRequest('mcp/message', () => {
-    throw new Error('client-side MCP connections are not supported; dsh configures MCP servers through its own plugins')
+    throw RequestError.methodNotFound('mcp/message')
   })
 
   app.onRequest('nes/start', () => {
-    throw new Error('NES is not supported by dsh')
+    throw RequestError.methodNotFound('nes/start')
   })
 
   app.onRequest('nes/suggest', () => {
-    throw new Error('NES is not supported by dsh')
+    throw RequestError.methodNotFound('nes/suggest')
   })
 
   app.onRequest('nes/close', () => {
-    throw new Error('NES is not supported by dsh')
+    throw RequestError.methodNotFound('nes/close')
   })
 
   app.onNotification('session/cancel', ({ params }) => {

@@ -52,6 +52,14 @@ export interface PromptOutcome {
   outputTokens: number
 }
 
+/** `accept()` 的返回：先响应客户端，再等 turn 结算。 */
+export interface AcceptedPrompt {
+  completion: Promise<PromptOutcome>
+}
+
+/** dsh 的 StopReason 是 merge-extensible union，这里只约束已实现的字面量。 */
+type PromptOutcomeDefaultless = PromptOutcome
+
 /**
  * 单个 ACP 连接的核心状态与接线。
  * initialize 时经 {@link activate} 绑定 client 与传输；事件监听按会话归属过滤。
@@ -190,28 +198,52 @@ export class ConnectionCore {
   }
 
   /**
-   * 运行一个 prompt 直到 turn 结算。
+   * 接受一个 prompt 并立即返回结算句柄，不等待 turn 完成。
+   *
+   * ACP v2 的 `session/prompt` 响应只表示"已接受"，完成状态经 `state_update`
+   * 传达，所以协议层必须先响应再继续驱动。v1 需要 `stopReason`，则 await
+   * 返回的 {@link AcceptedPrompt.completion}。
    * @param record - 目标会话记录。
    * @param message - 已转换的用户消息。
-   * @returns 停止原因与本 turn 的 token 增量。
+   * @returns 结算句柄；await 它得到停止原因与 token 增量。
    */
-  async drive(record: SessionRecord, message: UserMessage): Promise<PromptOutcome> {
+  accept(record: SessionRecord, message: UserMessage): AcceptedPrompt {
     if (record.inflight) throw new Error('session already has a prompt in flight')
     const beforeInput = record.usage.input
     const beforeOutput = record.usage.output
     // 抑制当前 prompt 用户消息的回显：客户端发 prompt 时已自行显示，
     // dsh 产生的 user/message 事件再回显会导致重复。turn 结束后清除。
     record.suppressUserMessageId = message.id
-    const stopReason = await new Promise<StopReason>((resolve, reject) => {
-      record.inflight = { resolve, reject }
+    const completion = new Promise<PromptOutcomeDefaultless>((resolve, reject) => {
+      record.inflight = {
+        resolve: (stopReason: StopReason) => {
+          record.suppressUserMessageId = null
+          resolve({
+            stopReason,
+            inputTokens: record.usage.input - beforeInput,
+            outputTokens: record.usage.output - beforeOutput,
+          })
+        },
+        reject: (error: unknown) => {
+          record.suppressUserMessageId = null
+          reject(error)
+        },
+      }
       record.agent.followup(message)
     })
-    record.suppressUserMessageId = null
-    return {
-      stopReason,
-      inputTokens: record.usage.input - beforeInput,
-      outputTokens: record.usage.output - beforeOutput,
-    }
+    return { completion }
+  }
+
+  /**
+   * 运行一个 prompt 直到 turn 结算。
+   *
+   * v1 的语义：`session/prompt` 响应携带 `stopReason`，因此必须等结算。
+   * @param record - 目标会话记录。
+   * @param message - 已转换的用户消息。
+   * @returns 停止原因与本 turn 的 token 增量。
+   */
+  async drive(record: SessionRecord, message: UserMessage): Promise<PromptOutcome> {
+    return await this.accept(record, message).completion
   }
 
   /** 取消当前 inflight prompt（用户取消）。 */

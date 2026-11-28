@@ -264,14 +264,28 @@ describe('ACP v2 协议', () => {
     expect(state.permissionSwitches).toEqual([{ preset: 'auto' }])
   })
 
-  test('不支持的请求面被拒绝', async () => {
+  test('未声明的方法返回 -32601 method not found', async () => {
+    // ACP 要求未声明的方法答 method_not_found；答 -32603 会被客户端当成服务端故障。
     const { conn } = connect()
     await initialize(conn)
-    await expect(conn.agent.request('auth/login', {})).rejects.toThrow()
-    await expect(conn.agent.request('providers/set', {})).rejects.toThrow()
-    await expect(conn.agent.request('session/set_config_option', { sessionId: 's1', option: { configId: 'x', value: true } })).rejects.toThrow()
-    await expect(conn.agent.request('mcp/message', {})).rejects.toThrow()
-    await expect(conn.agent.request('nes/start', {})).rejects.toThrow()
+    const created = await conn.agent.request('session/new', { cwd, mcpServers: [] })
+    const surfaces: [string, unknown][] = [
+      ['auth/login', { methodId: 'x' }],
+      ['auth/logout', {}],
+      ['providers/set', { providerId: 'p', apiType: 'openai', baseUrl: 'http://x' }],
+      ['providers/disable', { providerId: 'p' }],
+      ['mcp/message', { connectionId: 'c1', method: 'tools/list' }],
+      ['nes/start', {}],
+      ['nes/suggest', { sessionId: created.sessionId, uri: 'file:///a.ts', version: 1, position: { line: 0, character: 0 }, triggerKind: 'manual' }],
+      ['nes/close', { sessionId: created.sessionId }],
+      ['session/delete', { sessionId: created.sessionId }],
+    ]
+    for (const [method, params] of surfaces) {
+      let code: number | undefined
+      try { await conn.agent.request(method as never, params as never) }
+      catch (error) { code = (error as { code?: number }).code }
+      expect({ method, code }).toEqual({ method, code: -32601 })
+    }
   })
 
   test('审批请求桥为 v2 wire 结构（title + subject.toolCall）', async () => {
