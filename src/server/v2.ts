@@ -48,7 +48,7 @@ function isClientRuntimeMode(value: unknown): value is ClientRuntimeMode {
 }
 
 /** 本包版本，作为 ACP `initialize` 的实现版本上报（须与 package.json 一致）。 */
-const PACKAGE_VERSION = '0.2.0'
+const PACKAGE_VERSION = '0.2.1'
 
 /**
  * `session/set_config_option` 的解析器：兼容省略 `type` 判别的客户端。
