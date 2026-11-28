@@ -34,7 +34,8 @@ dsh loads ACP server bundles through **profiles** stored in `~/.dsh/profiles/<na
 
 ### A — Released version (package branch)
 
-Creates a profile named `acp` that installs `@echodevlab/dsh-acp-full` from the `package` branch (pre-built artifacts committed by CI).
+Creates a profile named `acp` that installs `@echodevlab/dsh-acp-full` from the `package` branch
+(pre-built artifacts committed by CI).
 
 ```sh
 mkdir -p ~/.dsh/profiles/acp
@@ -49,36 +50,96 @@ cd ~/.dsh/profiles/acp
   "private": true,
   "dependencies": {
     "@deepseek-ai/dsh-base": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-agent-preset-registry": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-error": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-subprocess": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-timeout": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-win32-process": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-permission-presets": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-experimental-auto-review": "0.2.2-rc.5",
     "@echodevlab/dsh-acp-full": "github:echodevlab/dsh-acp-full#package"
   },
   "dsh": {
     "profile": {
       "bundles": [
         "@deepseek-ai/dsh-base",
-        "@echodevlab/dsh-acp-full"
+        "@echodevlab/dsh-acp-full",
+        "@deepseek-ai/dsh-experimental-auto-review"
       ]
     }
   }
 }
 ```
 
-The preset registry is listed explicitly because a headless profile composes no GUI, and the
-registry is what backs the server's `mode` config option.
-
-`cordis.yml` and `cordis.patch.yml` (both empty arrays):
+`cordis.yml`:
 
 ```yaml
 []
 ```
 
-`pnpm-workspace.yaml`:
+`cordis.patch.yml` mounts the permission-preset table. `dsh-permission-presets` ships no bundle
+patch of its own, so it must be a plugin row here rather than a bundle entry; without it the server
+falls back to the standalone `sandbox` config option and no `auto` preset exists:
+
+```yaml
+- id: permission-presets
+  name: "@deepseek-ai/dsh-permission-presets"
+  config:
+    presets:
+      workspace-write:
+        sandbox: workspace-write
+        approval: ask
+      danger-full-access:
+        sandbox: danger-full-access
+        approval: never
+    defaultPreset: workspace-write
+```
+
+`pnpm-workspace.yaml` — the `allowBuilds` entries are **required**:
 
 ```yaml
 packages:
   - .
+
 nodeLinker: hoisted
+# dsh plugins declare their @deepseek-ai/* peers, and pnpm does not install peers by
+# default. Several of those peers are load-bearing at runtime, so this file lists them
+# in `dependencies` above; leaving them out breaks subprocess spawning.
 autoInstallPeers: false
+# node-pty and koffi ship native code, and dsh-subprocess-local builds its Windows job
+# runner in a postinstall. A profile that skips these builds starts fine but fails every
+# shell tool call with "Windows Job runner exited with exit code 1".
+allowBuilds:
+  '@deepseek-ai/dsh-subprocess-local': true
+  koffi: true
+  node-pty: true
+  protobufjs: true
+```
+
+Then configure at least one model route. `dsh-base` composes the DeepSeek adapters only; a profile
+that uses another gateway (or none of the built-in credentials) starts fine but fails the first
+prompt with `no adapter registered for provider ""`. Add the provider plugin to
+`cordis.patch.yml` and pin a default model:
+
+```yaml
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie:
+        displayName: Magpie
+        apiKeyEnv: MAGPIE_GATEWAY_KEY
+        api: openai-completions
+        baseURL: http://127.0.0.1:3425/v1
+        models:
+          - id: axon/deepseek-flash
+            name: DeepSeek Flash
+            contextWindow: 1000000
+            maxTokens: 384000
+            input: [text, image]
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: axon/deepseek-flash
 ```
 
 Install and run:
@@ -86,6 +147,13 @@ Install and run:
 ```sh
 pnpm install
 dsh --profile acp
+```
+
+Verify before wiring a client — this must print an `initialize` result:
+
+```sh
+printf '%s
+' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"probe","version":"1"},"capabilities":{}}}'   | dsh --profile acp | head -1
 ```
 
 ### B — Local development version (linked checkout)
@@ -105,21 +173,29 @@ cd ~/.dsh/profiles/acpdev
   "private": true,
   "dependencies": {
     "@deepseek-ai/dsh-base": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-agent-preset-registry": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-error": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-subprocess": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-timeout": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-win32-process": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-permission-presets": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-experimental-auto-review": "0.2.2-rc.5",
     "dsh-acp-full": "link:/path/to/dsh-acp-full"
   },
   "dsh": {
     "profile": {
       "bundles": [
         "@deepseek-ai/dsh-base",
-        "dsh-acp-full"
+        "dsh-acp-full",
+        "@deepseek-ai/dsh-experimental-auto-review"
       ]
     }
   }
 }
 ```
 
-`cordis.yml`, `cordis.patch.yml`, and `pnpm-workspace.yaml` are identical to the released profile above.
+`cordis.yml`, `cordis.patch.yml`, and `pnpm-workspace.yaml` are identical to the released profile
+above. Drop `@deepseek-ai/dsh-experimental-auto-review` from both the dependency list and the bundle
+list if you do not want the experimental Auto review preset.
 
 Install and run:
 
@@ -352,6 +428,22 @@ done | sort -k2 | uniq -f1 -D     # prints only the packages whose versions disa
 Reinstall the outliers with `bun add @deepseek-ai/<name>@0.2.2-rc.5`. Note that `npm install -g`
 writes to a different prefix (`%APPDATA%/npm/node_modules`) than the bun-managed tree the `dsh`
 binary loads from, so `npm i -g` alone may not fix a bun-installed dsh.
+
+**`subprocess-local: Windows Job runner exited with exit code 1 before proving its managed range
+empty`.** Every shell tool call fails while the ACP handshake still succeeds. The profile is missing
+its subprocess peers and/or its native builds:
+
+```sh
+cd ~/.dsh/profiles/<name>
+node node_modules/@deepseek-ai/dsh-subprocess-local/lib/runner.js   # prints the real error
+```
+
+Two causes, usually together:
+
+- `@deepseek-ai/dsh-error` (a peer of `dsh-win32-process`) is not installed, because pnpm does not
+  install peers by default. Add the peer packages to the profile's `dependencies`.
+- `node-pty` / `koffi` / `dsh-subprocess-local` never ran their install scripts, because
+  `allowBuilds` was left unset or as a placeholder. Set each to `true` and reinstall.
 
 **`has no provider/model`.** A session was created with an empty model selection because the first
 listed provider advertises no model catalog (API-key routes often do not). The server now skips
