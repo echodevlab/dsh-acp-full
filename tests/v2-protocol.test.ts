@@ -59,6 +59,45 @@ describe('ACP v2 协议', () => {
     expect(state.prompts).toBe(1)
   })
 
+  test('实时 assistant 流逐帧转发为增量更新', async () => {
+    // dsh 0.2 在生成过程中发布 agent/assistant-stream；结算事件只在回放时展开，
+    // 所以实时路径必须依赖这些帧，否则客户端要等整个 turn 才看到文本。
+    const ctx = {
+      handlers: new Map<string, (payload: unknown) => void>(),
+      on(this: any, name: string, fn: (payload: any) => void) { this.handlers.set(name, fn); return () => {} },
+      get: () => undefined,
+      logger: () => ({ info: () => {} }),
+    }
+    const core = new ConnectionCore(ctx as never, () => {})
+    const clientApp = client()
+    const seen: any[] = []
+    clientApp.onNotification('session/update', ({ params }) => { seen.push(params.update) })
+    const conn = clientApp.connect(createV2App(core, makeBridge(makeState()), {}, undefined, () => {}))
+    await conn.agent.request('initialize', {
+      protocolVersion: PROTOCOL_VERSION,
+      capabilities: {},
+      info: { name: 'test-client', title: 'Test Client', version: '0.0.0' },
+    })
+    const created = await conn.agent.request('session/new', { cwd, mcpServers: [] })
+    const record = core.sessions.get(created.sessionId as never)
+    expect(record).toBeTruthy()
+
+    const stream = ctx.handlers.get('agent/assistant-stream')
+    expect(stream).toBeTruthy()
+    // start 帧提供 turn/step；chunk 帧只带 attemptId。
+    stream!({ agent: record!.agent, frame: { type: 'start', attemptId: 'a1', revision: 1, turn: 3, step: 1 } })
+    stream!({ agent: record!.agent, frame: { type: 'chunk', attemptId: 'a1', revision: 1, index: 0, time: 1, chunk: { type: 'reasoning-delta', index: 0, text: 'pondering' } } })
+    stream!({ agent: record!.agent, frame: { type: 'chunk', attemptId: 'a1', revision: 1, index: 1, time: 2, chunk: { type: 'text-delta', index: 1, text: 'answer' } } })
+    await Bun.sleep(50)
+
+    const thought = seen.find(u => u.sessionUpdate === 'agent_thought_chunk')
+    const message = seen.find(u => u.sessionUpdate === 'agent_message_chunk')
+    expect(thought).toMatchObject({ content: { type: 'text', text: 'pondering' } })
+    expect(message).toMatchObject({ content: { type: 'text', text: 'answer' } })
+    // 两条增量必须共享合成的消息 id，客户端才能归到同一个 step。
+    expect(thought.messageId).toBe(message.messageId)
+  })
+
   test('未知会话的 prompt 被拒绝', async () => {
     const { conn } = connect()
     await initialize(conn)

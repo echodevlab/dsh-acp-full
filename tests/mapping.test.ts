@@ -20,27 +20,37 @@ describe('mapSessionEvent', () => {
 
   // dsh 0.2 把每个 step 的模型流随 `assistant/message` 持久化为 compact records
   // （run = time0 + dt[] + texts[]），不再有独立的 `assistant/chunk` 事件。
-  test('assistant/message text-chunks → agent_message_chunk（合成 id）', () => {
+  test('assistant/message text-chunks → agent_message_chunk（回放展开）', () => {
     const updates = mapSessionEvent(event('assistant/message', {
       turn: 2,
       step: 1,
       message: { role: 'assistant', id: 'a1', content: [], source: { kind: 'model' } },
       stream: [{ type: 'text-chunks', time0: 10, index: 0, dt: [5], texts: ['hi', ' there'] }],
-    }))
+    }), { expandStream: true })
     expect(updates).toEqual([
       { kind: 'agent_message_chunk', messageId: assistantMessageId(2, 1), content: { type: 'text', text: 'hi' } },
       { kind: 'agent_message_chunk', messageId: assistantMessageId(2, 1), content: { type: 'text', text: ' there' } },
     ])
   })
 
-  test('assistant/message reasoning-chunks → agent_thought_chunk', () => {
+  test('assistant/message reasoning-chunks → agent_thought_chunk（回放展开）', () => {
     const updates = mapSessionEvent(event('assistant/message', {
       turn: 1,
       step: 1,
       message: { role: 'assistant', id: 'a2', content: [], source: { kind: 'model' } },
       stream: [{ type: 'reasoning-chunks', time0: 1, index: 0, dt: [], texts: ['thinking'] }],
-    }))
+    }), { expandStream: true })
     expect(updates).toEqual([{ kind: 'agent_thought_chunk', messageId: assistantMessageId(1, 1), content: { type: 'text', text: 'thinking' } }])
+  })
+
+  test('assistant/message 默认不展开（实时流已发过，避免重复）', () => {
+    const updates = mapSessionEvent(event('assistant/message', {
+      turn: 1,
+      step: 1,
+      message: { role: 'assistant', id: 'a3', content: [], source: { kind: 'model' } },
+      stream: [{ type: 'text-chunks', time0: 1, index: 0, dt: [], texts: ['live'] }],
+    }))
+    expect(updates).toEqual([])
   })
 
   test('assistant/attempt 不回放（该尝试没有 surface 内容）', () => {

@@ -137,12 +137,42 @@ function diffsFromResultMeta(meta: unknown): ResultFileDiff[] {
 }
 
 /**
+ * 把一段持久化的 assistant 流展开为增量更新。
+ *
+ * 只在回放历史时使用：实时连接已经通过 `agent/assistant-stream` 逐帧发过同样的内容。
+ * @param data - `assistant/message` 事件的数据。
+ * @returns text / reasoning 增量与图片块更新。
+ */
+export function expandAssistantStreamUpdates(data: SessionEventMap['assistant/message']): NeutralUpdate[] {
+  const { turn, step, stream } = data
+  const messageId = assistantMessageId(turn, step)
+  const updates: NeutralUpdate[] = []
+  for (const { chunk } of expandAssistantStream(stream as readonly AssistantStreamRecord[])) {
+    if (chunk.type === 'text-delta') {
+      updates.push({ kind: 'agent_message_chunk', messageId, content: { type: 'text', text: chunk.text } })
+    }
+    else if (chunk.type === 'reasoning-delta') {
+      updates.push({ kind: 'agent_thought_chunk', messageId, content: { type: 'text', text: chunk.text } })
+    }
+    else if (chunk.type === 'block-end' && chunk.block.type === 'image') {
+      updates.push({ kind: 'agent_message_chunk', messageId, content: { type: 'image', ref: chunk.block.attachment } })
+    }
+  }
+  return updates
+}
+
+/**
  * 一个 durable 会话事件 → 中立更新序列。
  * 不产生更新的边界事件（turn/step 等）返回空数组。
+ *
+ * `assistant/message` 的流只在回放时展开：实时连接的内容已由 `agent/assistant-stream`
+ * 逐帧发出，重复展开会让客户端看到两份相同文本。
  * @param event - 已提交的会话事件。
+ * @param options - `expandStream` 为真时展开 assistant 流（回放历史用）。
  * @returns 该事件产生的全部中立更新。
  */
-export function mapSessionEvent(event: SessionEvent): NeutralUpdate[] {
+export function mapSessionEvent(event: SessionEvent, options?: { expandStream?: boolean }): NeutralUpdate[] {
+  const expandStream = options?.expandStream === true
   const { type, data } = event
   const rawType = type as string
   // 插件扩展事件（plan/mode、session/title）不在核心 SessionEventMap 联合内，先按字面结构收窄。
@@ -163,23 +193,12 @@ export function mapSessionEvent(event: SessionEvent): NeutralUpdate[] {
     }
     case 'assistant/message': {
       // 0.2 把每个 step 的完整模型流随结算事件持久化（`stream`），取代了逐块的
-      // `assistant/chunk` 事件。展开后按顺序还原 text / reasoning 增量与图片块，
-      // 客户端仍然收到与旧版相同的 chunk 序列。
-      const { turn, step, stream } = data as SessionEventMap['assistant/message']
-      const messageId = assistantMessageId(turn, step)
-      const updates: NeutralUpdate[] = []
-      for (const { chunk } of expandAssistantStream(stream as readonly AssistantStreamRecord[])) {
-        if (chunk.type === 'text-delta') {
-          updates.push({ kind: 'agent_message_chunk', messageId, content: { type: 'text', text: chunk.text } })
-        }
-        else if (chunk.type === 'reasoning-delta') {
-          updates.push({ kind: 'agent_thought_chunk', messageId, content: { type: 'text', text: chunk.text } })
-        }
-        else if (chunk.type === 'block-end' && chunk.block.type === 'image') {
-          updates.push({ kind: 'agent_message_chunk', messageId, content: { type: 'image', ref: chunk.block.attachment } })
-        }
-      }
-      return updates
+      // `assistant/chunk` 事件。
+      //
+      // 实时连接上这些增量已由 `agent/assistant-stream` 逐帧发出，这里再发一遍会让
+      // 客户端看到重复文本。因此只有**回放**（session/load、resume 重放历史）才展开
+      // 该流；`ConnectionCore` 通过 replay 路径显式传入 `expandStream: true`。
+      return expandStream === true ? expandAssistantStreamUpdates(data as SessionEventMap['assistant/message']) : []
     }
     case 'assistant/attempt': {
       // 0.2 起模型流以 `assistant/message.stream` 的形式随结算事件持久化，

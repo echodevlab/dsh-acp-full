@@ -2,13 +2,13 @@
 
 import type { StopReason } from '@agentclientprotocol/sdk'
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
+import type { Agent, AgentHandle, AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ReasoningEffortId } from '@deepseek-ai/dsh-llm/brand'
 import type { Session, SessionEvent, SessionId as SessionIdType } from '@deepseek-ai/dsh-session'
 import type { ApprovalOutcome, ApprovalRequest } from '@deepseek-ai/dsh-user-approval'
 import type { SessionSelection } from './config-options.ts'
-import { mapSessionEvent, stopReasonFor, type NeutralUpdate } from './mapping.ts'
+import { assistantMessageId, mapSessionEvent, stopReasonFor, type NeutralUpdate } from './mapping.ts'
 
 /** 与版本无关的 client 调用面（v1/v2 AgentContext 均满足）。 */
 export interface AcpClientCall {
@@ -66,6 +66,8 @@ type PromptOutcomeDefaultless = PromptOutcome
  */
 export class ConnectionCore {
   readonly sessions = new Map<SessionIdType, SessionRecord>()
+  /** 每个活跃流尝试的 turn/step，由 start 帧填充、end 帧清除。 */
+  private readonly streamPositions = new Map<string, { turn: number; step: number }>()
   private activeClient: AcpClientCall | null = null
   private emitFn: EmitFn | null = null
   private protocolGeneration: ProtocolGeneration = 1
@@ -89,6 +91,10 @@ export class ConnectionCore {
     this.disposers.push(this.ctx.on('session/event', (session, event) => void this.onSessionEvent(session, event)))
     this.disposers.push(this.ctx.on('agent/status', ({ agent, status }) => void this.onAgentStatus(agent, status)))
     this.disposers.push(this.ctx.on('agent/error', payload => this.onAgentError(payload.agent, payload.error)))
+    // 实时流：`agent/assistant-stream` 是进程内逐帧发布（start/chunk/end），
+    // 而 `session/event` 的 assistant/message 是**结算后**的持久化事件。
+    // 只订阅前者产生增量，避免同一段文本被发两次。
+    this.disposers.push(this.ctx.on('agent/assistant-stream', payload => void this.onAssistantStream(payload.agent, payload.frame)))
   }
 
   /**
@@ -191,7 +197,8 @@ export class ConnectionCore {
           record.usage.output += usage.outputTokens
         }
       }
-      const updates = mapSessionEvent(event)
+      // 回放历史：实时流已经过去，只能从持久化事件里展开增量。
+      const updates = mapSessionEvent(event, { expandStream: true })
       if (updates.length === 0) continue
       await this.emit(record.sessionId, updates)
     }
@@ -372,6 +379,47 @@ export class ConnectionCore {
         inflight.resolve(stopReasonFor(event.data.reason))
       }
       updates.push({ kind: 'state_update', state: 'idle', stopReason: stopReasonFor(event.data.reason) })
+    }
+    if (updates.length === 0) return
+    await this.emit(record.sessionId, updates)
+  }
+
+  /**
+   * 实时转发一个 assistant 流帧为 ACP 增量更新。
+   *
+   * dsh 0.2 的 `agent/assistant-stream` 在模型产出时逐帧发布 `start`/`chunk`/`end`；
+   * `start` 与 `end` 只标记尝试边界，没有可转发的内容。chunk 帧携带原始
+   * `StreamChunk`，这里只取 text / reasoning 增量与图片块——与结算事件展开出的
+   * 序列一致，但发生在生成过程中。
+   * @param agent - 产生该帧的 agent。
+   * @param frame - 一帧流发布。
+   */
+  private async onAssistantStream(agent: Agent, frame: AssistantStreamFrame): Promise<void> {
+    const record = this.recordFor(agent)
+    if (!record) return
+    // `turn`/`step` 只出现在 start 帧上；chunk 帧靠 attemptId 关联。
+    if (frame.type === 'start') {
+      this.streamPositions.set(frame.attemptId, { turn: frame.turn, step: frame.step })
+      return
+    }
+    if (frame.type === 'end') {
+      this.streamPositions.delete(frame.attemptId)
+      return
+    }
+    const position = this.streamPositions.get(frame.attemptId)
+    // 没有 start 帧就无法确定 messageId（客户端会把它归错消息），宁可不发。
+    if (position === undefined) return
+    const messageId = assistantMessageId(position.turn, position.step)
+    const chunk = frame.chunk
+    const updates: NeutralUpdate[] = []
+    if (chunk.type === 'text-delta') {
+      updates.push({ kind: 'agent_message_chunk', messageId, content: { type: 'text', text: chunk.text } })
+    }
+    else if (chunk.type === 'reasoning-delta') {
+      updates.push({ kind: 'agent_thought_chunk', messageId, content: { type: 'text', text: chunk.text } })
+    }
+    else if (chunk.type === 'block-end' && chunk.block.type === 'image') {
+      updates.push({ kind: 'agent_message_chunk', messageId, content: { type: 'image', ref: chunk.block.attachment } })
     }
     if (updates.length === 0) return
     await this.emit(record.sessionId, updates)

@@ -332,8 +332,8 @@ connection.
 | dsh durable event | v1 update | v2 update |
 | --- | --- | --- |
 | `user/message` | `user_message_chunk` (suppressed for the current prompt) | `user_message_chunk` (suppressed for the current prompt) |
-| `assistant/message` text chunks | `agent_message_chunk` | `agent_message_chunk` |
-| `assistant/message` reasoning chunks | `agent_thought_chunk` | `agent_thought_chunk` |
+| `agent/assistant-stream` chunk (live) | `agent_message_chunk` / `agent_thought_chunk` as produced | same |
+| `assistant/message` (replay only) | `agent_message_chunk` / `agent_thought_chunk` | same |
 | `assistant/attempt` | — (no surface content) | — |
 | `tool/call` | `tool_call` | `tool_call_update` |
 | `tool/result` | `tool_call_update` (+ `rawOutput`) | `tool_call_content_chunk` + `tool_call_update` |
@@ -343,7 +343,14 @@ connection.
 | `request/header` | `available_commands_update` | `available_commands_update` |
 | `agent/status`, `turn/end` | — | `state_update` (incl. idle `stopReason`) |
 
-Assistant chunk correlation uses the synthetic message id `assistant-<turn>-<step>` (dsh stream chunks carry no message identity). Since dsh 0.2 persists one compact `stream` record per step rather than emitting incremental events, a step's chunks are expanded from `assistant/message.stream` with `expandAssistantStream` and arrive together when the step settles.
+Assistant chunk correlation uses the synthetic message id `assistant-<turn>-<step>`, because neither the live frames nor the persisted stream carry a message identity.
+
+Text and reasoning stream **while the model is generating**. dsh 0.2 publishes
+`agent/assistant-stream` per chunk frame (`start`/`chunk`/`end`); the server forwards text and
+reasoning deltas and image blocks as they arrive. The durable `assistant/message` event carries the
+same chunks compacted into one `stream` record, and is expanded only when replaying history
+(`session/load`, `session/resume` with `replayFrom`) — expanding it on a live connection would
+duplicate everything the client already received.
 
 The `user/message` event for the prompt currently being driven is suppressed: the client already displayed the user's input when it sent `session/prompt`, so echoing it back would duplicate the message. Historical `user/message` events (replayed on `session/load`) are still streamed.
 
@@ -480,7 +487,6 @@ bun run build       # lib/ (bun) + lib/types (tsc)
 
 - **Session deletion is unsupported.** dsh persisted logs are append-only; `session/delete` is rejected and not advertised in capabilities.
 - **v2 has no mode notification surface.** `plan/mode` changes reach v1 clients as `current_mode_update`; v2 clients observe plan state through `plan_update` only. `session/set_mode` maintains the ACP-facing mode and does not force dsh's plan mode (the model toggles that through its own tools).
-- **Streamed deltas are replayed from the settlement event.** dsh 0.2 persists one compact model stream per step instead of emitting `assistant/chunk` events, so chunks reach the client when the step settles. `session/load` replay is unaffected.
 - **No `usage_update` notification.** dsh reports per-step token accounting but no context-window size; v1 prompt responses carry usage instead.
 - **`terminal_update` (v2) has no dsh source.** dsh terminal output arrives through tool results.
 - **`supported` in `providers/list` is empty.** dsh provider routes do not expose ACP wire-protocol names; providers are reported as required.
