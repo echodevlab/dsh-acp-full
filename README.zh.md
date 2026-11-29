@@ -147,7 +147,7 @@ dsh --profile acpdev
 | session/load | 支持（恢复会话并重放历史） | —（v2 draft 无此方法） |
 | session/set_mode | 支持（agent preset id） | —（v2 draft 无此方法） |
 | session/delete | 不支持（dsh 日志仅追加） | 不支持 |
-| session/set_config_option | 不支持 | 支持（mode/model/effort/sandbox） |
+| session/set_config_option | 不支持 | 支持（mode/model/effort/sandbox/permission） |
 | providers/list | 支持（dsh LLM 路由） | 支持 |
 | providers/set、providers/disable | 不支持（部署持有） | 不支持 |
 | auth / logout | 不支持 | 不支持 |
@@ -264,9 +264,28 @@ tool-working-directory (@deepseek-ai/dsh-working-directory):
 
 dsh 的审批问题被桥接为 `session/request_permission`（`allow-once` / `reject-once`）。取消问题、或没有活跃连接时，回落到 dsh 审批瀑布的其余环节。
 
+### 权限预设（打包选择器）
+
+dsh 0.2 把文件沙箱与审批策略打包成命名**权限预设**（`@deepseek-ai/dsh-permission-presets`），
+即桌面端的「权限」下拉框。组合了 `ctx.permissionPresets` 时本服务直接公布它（`configId:
+"permission"`）。切换会写 `permission/preset` 事件，再经各自的 setter 写变动过的旋钮
+（`sandbox/mode`、`approval/policy`），因此两个旋钮都能靠事件日志在 `session/load` 与
+`session/resume` 时恢复。
+
+预设与独立的 `sandbox` 选项写的是**同一份旋钮状态，且两者同时公布**：
+
+- **有预设时 `sandbox` 仍在。** 不同客户端各有自己的一面：T3 Code 的档位选择器写 `sandbox`，
+  权限下拉框写 `permission`。只公布其一会让另一侧的写入落到未公布的 `configId` 上，被客户端
+  静默跳过——T3 Code 的 *Full access* 就永远不生效。两侧的当前值每次都从会话日志重读，所以
+  显示始终同步。
+- **`currentValue` 可能是 `custom`。** 旋钮组合不匹配任何已声明预设时（例如显式改过
+  `sandbox` 之后），生效值是保留值 `custom`：可展示，但不可作为切换目标。
+- **sandbox 写失败会报错。** `setSandboxMode` 的异常会作为请求错误返回给客户端，而不是记日志
+  后吞掉——静默丢弃的写入会让面板显示会话并未真正运行的档位。
+
 ### Sandbox 模式
 
-文件沙箱模式（`read-only` / `workspace-write` / `danger-full-access`）作为 v2 会话 config option 暴露（`configId: "sandbox"`）。切换时通过 dsh 的 `sandbox-policy` 服务向会话日志追加 `sandbox/mode` 事件，覆写在 `session/load` 与 `session/resume` 时从事件日志解析恢复。未组合 `sandbox-policy` 服务时该选项整体省略。初始覆写可通过 `sandbox` 配置字段设置。
+文件沙箱模式（`read-only` / `workspace-write` / `danger-full-access`）作为会话 config option 暴露（`configId: "sandbox"`），无论是否组合权限预设。切换时通过 dsh 的 `sandbox-policy` 服务向会话日志追加 `sandbox/mode` 事件，覆写在 `session/load` 与 `session/resume` 时从事件日志解析恢复。未组合 `sandbox-policy` 服务时该选项整体省略。初始覆写可通过 `sandbox` 配置字段设置。
 
 ## 数据流
 
@@ -307,6 +326,27 @@ bun test            # 单测 + 进程内 ACP v1/v2 协议测试
 bun run build       # lib/（bun 打包）+ lib/types（tsc 声明）
 ```
 
+## 排查
+
+**客户端卡在启动、mode 列表为空或偏少。** 两种静默失败的症状相同，都不会在连接上报错：
+
+- **条目没有激活。** 启动器会打 `dsh: warning: 1 entry did not activate`，随后是条目 id 与错误。
+  如果那个条目是 `acp-full`，就根本没有 ACP 服务在监听，探针永远收不到 `initialize` 响应。
+  profile 用 `link:` 指向本地检出时，最常见的成因是 `lib/` 是旧构建——插件加载的是
+  `lib/index.js`，不是 `src/`。改完源码要重跑 `bun run build`，并确认 `package.json` 的 `main`。
+- **preset 被判 broken。** `listPresets()` 会把挂载审计失败的 preset 从花名册里滤掉，所以少了
+  `standard`/`ptc` 的列表，看起来和「部署根本没声明它们」一模一样。在进程内 boot profile，读
+  注册表 `listed[].broken` 才能看到真实原因。
+
+**`dsh: startup failed: … required plugin did not activate`。** 是组合（不是本包）不完整。看启动器
+打印的诊断日志路径：标成 *waiting for services* 的行意味着 bundle 栈里缺了某个 provider 插件。
+特别是 profile 必须在**本包之前**组合 `@deepseek-ai/dsh-base`；只组合了 `@deepseek-ai/dsh-acp-app`
+的 profile 会卡在 `agents`、`llm`、`sessions`、`sessionPersistence` 上。
+
+**`Failed plugins: acp-full … does not provide an export named …`。** 全局 `dsh` 安装里混了版本——
+dsh 0.2.2-rc.5 的 `@deepseek-ai/dsh-*` 是锁步发布的，磁盘上留一个旧兄弟包（例如
+`dsh-sandbox@0.1.5-rc.2` 与 `dsh-sandbox-policy@0.2.2-rc.5` 并存）就会让**每个**插件的导入图断掉。
+
 ## Known Limitations and Deferred Work（已知限制与后续工作）
 
 - **会话删除不受支持。** dsh 持久化日志仅追加；`session/delete` 被拒绝且不在 capabilities 中声明。
@@ -315,5 +355,5 @@ bun run build       # lib/（bun 打包）+ lib/types（tsc 声明）
 - **v2 `terminal_update` 没有 dsh 数据源。** dsh 终端输出经由工具结果到达；终端 presenter 的 `output` 与退出状态改为随 `tool_call_update` 携带。
 - **工具 location 只接受绝对路径。** ACP 将其类型定为 `AbsolutePath`；工具给出相对路径且拿不到绝对会话 `cwd` 时不发 location，而不是发 schema 禁止的路径。
 - **`providers/list` 的 `supported` 为空。** dsh provider 路由不暴露 ACP wire 协议名；provider 均报告为 required。
-- **客户端侧 MCP、NES、document 面不受 dsh 支持**，按上表拒绝或忽略。v2 的 `session/set_config_option` 支持 mode/model/effort/sandbox。
+- **客户端侧 MCP、NES、document 面不受 dsh 支持**，按上表拒绝或忽略。v2 的 `session/set_config_option` 支持 mode/model/effort/sandbox/permission。
 - `resource_link` 内容渲染为文本而非结构化链接（dsh 没有资源链接块）。

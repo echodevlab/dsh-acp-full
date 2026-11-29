@@ -285,8 +285,11 @@ Three details of that traffic are handled specifically for T3 Code:
 
 1. **`session/set_config_option` without `type`.** ACP v2 models the value as a discriminated union
    (`type: "id"` / `type: "boolean"`), but T3 Code sends `{ sessionId, configId, value }`. The server
-   normalizes a bare string to `type: "id"` and a bare boolean to `type: "boolean"` before schema
-   validation, so both the strict and lax shapes work.
+   normalizes a bare string to `type: "id"` and a bare boolean to `type: "boolean"` **on the wire**,
+   ahead of the protocol router. It cannot live in the request handler: SDK 1.4 parses built-in
+   methods with generated schemas and refuses a replacement parser (`Cannot replace the built-in
+   ACP v2 request parser`), so registering one throws and the whole plugin entry fails to activate.
+   Both the strict and lax shapes work.
 2. **`session/request_permission` per protocol generation.** v1 takes a top-level `toolCall`; v2
    takes `title` plus `subject: { type: "tool_call", toolCall }`. Emitting the v1 shape to a v2 client
    is rejected as *Invalid params*, which silently fails every approval.
@@ -306,7 +309,7 @@ The connection router reads the client's `initialize` request and dispatches to 
 | session/load | yes (resume session and replay history) | — (not in v2 draft) |
 | session/set_mode | yes (agent preset id) | — (not in v2 draft) |
 | session/delete | no (dsh logs are append-only) | no |
-| session/set_config_option | yes for the `devin` client adapter | yes (mode/model/effort/permission) |
+| session/set_config_option | yes for the `devin` client adapter | yes (mode/model/effort/sandbox/permission) |
 | permission presets (sandbox + approval), incl. Auto review | via `configId: "permission"` | yes |
 | providers/list | yes (dsh LLM routes) | yes |
 | providers/set, providers/disable | no (deployment-owned) | no |
@@ -524,6 +527,18 @@ incomplete. Check the diagnostic log path printed by the launcher: rows listed a
 services* mean a provider plugin is missing from the bundle stack. In particular a profile must
 compose `@deepseek-ai/dsh-base` **before** this package; a profile that only composed
 `@deepseek-ai/dsh-acp-app` will hang on `agents`, `llm`, `sessions`, `sessionPersistence`.
+
+**The client hangs on startup and the mode list is empty or short.** Two silent-failure modes have
+the same symptom, and both drop rows without an error on the connection:
+
+- *An entry did not activate.* The launcher logs `dsh: warning: 1 entry did not activate`, then the
+  entry id and its error. If that entry is `acp-full`, no ACP server is listening at all, so a probe
+  never receives an `initialize` result. A stale `lib/` build is the usual cause when a linked
+  profile is in use: the plugin loads `lib/index.js`, not `src/`. Re-run `bun run build` after
+  changing the source, and check `package.json` `main`.
+- *A preset is broken.* `listPresets()` drops presets whose mount audit failed, so a mode roster
+  that lost `standard`/`ptc` looks exactly like a deployment that never declared them. Boot the
+  profile in-process and read the registry's `listed[].broken` field for the actual reason.
 
 **`Failed plugins: acp-full … does not provide an export named …`.** The global `dsh` installation
 has mixed versions on disk — dsh 0.2.2-rc.5 publishes `@deepseek-ai/dsh-*` packages in lockstep, and

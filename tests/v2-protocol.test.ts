@@ -194,20 +194,20 @@ describe('ACP v2 协议', () => {
     })).rejects.toThrow()
   })
 
-  test('session/set_config_option 接受省略 type 判别的载荷（客户端兼容）', async () => {
+  test('session/set_config_option 拒绝省略 type 判别的载荷（in-process 直连 SDK）', async () => {
     // ACP v2 draft 把取值建模为带 type 判别的 union；多数客户端（含 T3 Code）沿 v1
-    // 习惯直接发 { sessionId, configId, value }。v2.ts 的 parser 与 wire 层都会补齐
-    // 判别，因此裸值必须被接受而不是判成 Invalid params。
+    // 习惯直接发 { sessionId, configId, value }。SDK 1.4 用生成的 schema 解析内置
+    // 方法，且**禁止替换内置 parser**（`Cannot replace the built-in ACP v2 request
+    // parser`），所以裸值在这一层必然是 Invalid params，客户端兼容只能落在 wire 层
+    // ——见 wire.test.ts 与 wire-route.test.ts（走真实路由器 + 规范化流）。
     const { conn } = connect()
     await initialize(conn)
     const created = await conn.agent.request('session/new', { cwd, mcpServers: [] })
-    const response = await conn.agent.request('session/set_config_option', {
+    await expect(conn.agent.request('session/set_config_option', {
       sessionId: created.sessionId,
       configId: 'model',
       value: 'deepseek/deepseek-reasoner',
-    } as never)
-    const modelOption = response.configOptions.find((option: { configId: string }) => option.configId === 'model')
-    expect(modelOption.currentValue).toBe('deepseek/deepseek-reasoner')
+    } as never)).rejects.toThrow()
   })
 
   test('session/resume 按 replayFrom:start 回放完整历史', async () => {
